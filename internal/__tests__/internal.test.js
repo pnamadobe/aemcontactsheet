@@ -316,3 +316,193 @@ test('exportContactSheetToAdobeExpress builds multi-page HzJSON v1 and creates a
   assert.equal(expressRes.sharedLinkEnabled, true);
   assert.equal(expressRes.placedAssets, 6);
 });
+
+function makeFakePngBuffer(width, height, totalBytes) {
+  const buf = Buffer.alloc(Math.max(32, totalBytes), 0x41);
+  // PNG signature + IHDR width/height at offsets 16 and 20
+  buf[0] = 0x89;
+  buf[1] = 0x50;
+  buf[2] = 0x4e;
+  buf[3] = 0x47;
+  buf[4] = 0x0d;
+  buf[5] = 0x0a;
+  buf[6] = 0x1a;
+  buf[7] = 0x0a;
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return buf;
+}
+
+test('exportContactSheetToFireflyBoard splits rawBlob batches by byte size and recovers from HTTP 413', async () => {
+  // 5 non-direct-format assets (PSD) with no downloadUrl -> all go through rawBlob path
+  const rawPsds = collegeRaw.slice(0, 5).map((item, idx) => ({
+    ...item,
+    'dc:format': 'image/vnd.adobe.photoshop',
+    'repo:name': `hero-${idx}.psd`,
+    thumbnailUrl: `https://author-p59602-e520244.adobeaemcloud.com/thumb-${idx}.png?sig=abc`,
+    downloadUrl: null,
+  }));
+  const model = buildSheetModel({ rawAssets: rawPsds, sourceLabel: 'PSD Folder' });
+  const config = createDefaultConfig({
+    header: { title: 'Large RawBlob Test' },
+    fields: [{ key: 'common:title', label: 'Title', maxLines: 1, showLabel: false }],
+    layout: { columns: 3 },
+  });
+
+  // Each rawBlob is ~350 KB raw (~470 KB base64) so 5 cards would be ~2.35 MB if packed into 1 batch
+  const bigPng = makeFakePngBuffer(1200, 900, 350 * 1024);
+  const smallPng = makeFakePngBuffer(600, 450, 40 * 1024);
+  const fakeAem = {
+    fetchAssetThumbnailBuffer: async (_asset, { targetPx }) => ({
+      buffer: targetPx <= 600 ? smallPng : bigPng,
+      ext: 'png',
+      mime: 'image/png',
+    }),
+  };
+
+  const composeBodySizes = [];
+  let sawFirstMultiMediaBatch = false;
+  const fakeBoardsFetch = async (urlStr, opts = {}) => {
+    if (urlStr.endsWith('/mcp')) {
+      return new Response(
+        'data: ' +
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify({ boardId: 'urn:aaid:sc:US:board-413' }) }],
+              isError: false,
+            },
+          }) +
+          '\n\n',
+        { status: 200 }
+      );
+    }
+    if (urlStr.endsWith('/compose')) {
+      const bodyStr = String(opts.body || '');
+      const bodyBytes = Buffer.byteLength(bodyStr, 'utf8');
+      composeBodySizes.push(bodyBytes);
+      const body = JSON.parse(bodyStr);
+
+      // Simulate an even stricter server returning 413 on the first batch with addItemsToArtboard
+      const hasAddMedia = body.operations.some((op) => op.type === 'addItemsToArtboard');
+      if (hasAddMedia && !sawFirstMultiMediaBatch) {
+        sawFirstMultiMediaBatch = true;
+        return new Response(
+          JSON.stringify({ errorCode: 'Http', message: 'request entity too large', isExpected: false }),
+          { status: 413 }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          boardId: body.boardId,
+          operationResults: body.operations.map((op, i) => ({
+            type: op.type,
+            ref: op.ref,
+            status: 'success',
+            createdEntityIds: [`ent-${op.ref || i}`],
+          })),
+          refs: {},
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response('Not found', { status: 404 });
+  };
+
+  const res = await exportContactSheetToFireflyBoard({
+    model,
+    config,
+    aem: fakeAem,
+    bearerToken: 'mock-ims-token',
+    fetchImpl: fakeBoardsFetch,
+  });
+
+  assert.equal(res.placedCards, 5);
+  assert.ok(sawFirstMultiMediaBatch, 'Expected simulated 413 to be triggered and recovered');
+  // Every `/compose` request must stay under 1 MB (never packing all 5 x 470 KB rawBlobs together)
+  for (const sz of composeBodySizes) {
+    assert.ok(sz < 1_000_000, `Expected /compose body < 1 MB, got ${sz} bytes`);
+  }
+  assert.ok(composeBodySizes.length >= 5, `Expected multiple byte-budgeted batches, got ${composeBodySizes.length}`);
+});
+
+test('exportContactSheetToAdobeExpress keeps document.json strictly below Sensei 10 MiB limit', async () => {
+  // 12 assets whose initial thumbnails are ~900 KB raw (~1.2 MB base64 each -> ~14.4 MB total if unbudgeted)
+  const rawLarge = collegeRaw.slice(0, 12).map((item, idx) => ({
+    ...item,
+    id: `urn:aaid:aem:large-${idx}`,
+    'repo:name': `banner-${idx}.png`,
+    'dc:format': 'image/png',
+    thumbnailUrl: `https://author-p59602-e520244.adobeaemcloud.com/thumb-large-${idx}.png?sig=xyz`,
+    downloadUrl: `https://author-p59602-e520244.adobeaemcloud.com/orig-large-${idx}.png?sig=xyz`,
+  }));
+  const model = buildSheetModel({ rawAssets: rawLarge, sourceLabel: 'Large PNGs' });
+  const config = createDefaultConfig({
+    header: { title: 'Large Express Deck' },
+    layout: { columns: 3 },
+  });
+  const paginated = paginate(model, config);
+
+  const hugePng = makeFakePngBuffer(900, 600, 900 * 1024);
+  const fakeAem = {
+    fetchAssetThumbnailBuffer: async () => ({
+      buffer: hugePng,
+      ext: 'png',
+      mime: 'image/png',
+    }),
+  };
+
+  let uploadedDocBytes = 0;
+  const fakeExpressFetch = async (urlStr, opts = {}) => {
+    if (urlStr.includes('/services/v2/predict')) {
+      const docBlob = opts.body.get('document');
+      const docText = await docBlob.text();
+      uploadedDocBytes = Buffer.byteLength(docText, 'utf8');
+      if (uploadedDocBytes > 10_485_760) {
+        return new Response(
+          JSON.stringify({
+            title: 'Input file size exceeds permitted size: 10485760 bytes',
+            status: 400,
+            report: '{"error_code":"REQUEST_TOO_LARGE"}',
+          }),
+          { status: 400 }
+        );
+      }
+      return new Response('', {
+        status: 202,
+        headers: { location: 'https://sensei.adobe.io/services/v2/status/req-large-1' },
+      });
+    }
+    if (urlStr.includes('/services/v2/status/req-large-1')) {
+      return new Response(
+        JSON.stringify({
+          status: 'SUCCEEDED',
+          results: { documentId: 'urn:aaid:sc:US:express-large-ok' },
+        }),
+        { status: 200 }
+      );
+    }
+    if (urlStr.includes('invitations.adobe.io/api/v4/share')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response('Not found', { status: 404 });
+  };
+
+  const res = await exportContactSheetToAdobeExpress({
+    jobId: 'test_express_large',
+    paginated,
+    model,
+    aem: fakeAem,
+    bearerToken: 'mock-express-token',
+    fetchImpl: fakeExpressFetch,
+  });
+
+  assert.equal(res.documentId, 'urn:aaid:sc:US:express-large-ok');
+  assert.ok(uploadedDocBytes > 0);
+  assert.ok(
+    uploadedDocBytes <= 9_200_000,
+    `Expected Sensei document.json <= 9.2 MB, got ${uploadedDocBytes} bytes`
+  );
+});

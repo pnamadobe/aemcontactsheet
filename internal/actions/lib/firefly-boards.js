@@ -15,6 +15,11 @@ import { mapWithConcurrency } from '../../../actions/lib/utils.js';
 const DEFAULT_DOC_SERVICE_URL = 'https://hz-aura-doc-service.adobe.io';
 const DEFAULT_FEDERATED_MCP_URL = 'https://adobe-copilot-prod.adobe.io/mcp';
 const DEFAULT_BOARDS_WEB_URL = 'https://firefly.adobe.com/boards';
+const MAX_COMPOSE_OPS = 20;
+// Keep each `/compose` JSON body comfortably below HTTP gateway / body-parser payload limits (prevents 413).
+const MAX_COMPOSE_BATCH_BYTES = 850 * 1024;
+// Cap each individual `rawBlob` binary (~600 KB raw -> ~800 KB base64) so a single image doesn't trigger 413.
+const MAX_RAW_BLOB_BYTES = 600 * 1024;
 
 /** Read PNG or JPEG pixel dimensions directly from the buffer header (`resolveItems.ts` requires exact width/height match on `rawBlob`). */
 export function readImageDimensions(buf) {
@@ -199,7 +204,9 @@ export async function composeFireflyBoard({
     await new Promise((r) => setTimeout(r, backoffMs[attempt]));
   }
 
-  throw new Error(`Firefly Boards /compose failed (${lastStatus}): ${lastErrText.slice(0, 240)}`);
+  const err = new Error(`Firefly Boards /compose failed (${lastStatus}): ${lastErrText.slice(0, 240)}`);
+  err.status = lastStatus;
+  throw err;
 }
 
 /** Compute the exact canvas dimensions `BoardSessionV2` uses for a single placed image (proportional 2048px height cap). */
@@ -355,31 +362,67 @@ export async function exportContactSheetToFireflyBoard({
     }
   }
 
-  if (needHighResFetch.length > 0 && aem) {
-    await mapWithConcurrency(needHighResFetch, 8, async (asset) => {
+  async function fetchBoundedRawBlob(asset, initialTargetPx = 2048, initialQuality = 'print') {
+    if (!aem || !asset) return null;
+    const attempts =
+      initialTargetPx > 1024
+        ? [
+            { targetPx: initialTargetPx, quality: initialQuality },
+            { targetPx: 1024, quality: 'screen' },
+            { targetPx: 600, quality: 'screen' },
+          ]
+        : [
+            { targetPx: initialTargetPx, quality: initialQuality },
+            { targetPx: 480, quality: 'screen' },
+          ];
+    let smallest = null;
+    for (const opts of attempts) {
       try {
-        // Request highest resolution rendition (up to 2048px Dynamic Media JPEG or 1280px Author web JPEG)
-        const { buffer } = await aem.fetchAssetThumbnailBuffer(asset, {
-          targetPx: 2048,
-          quality: 'print',
-        });
+        const { buffer } = await aem.fetchAssetThumbnailBuffer(asset, opts);
         const dims = readImageDimensions(buffer);
-        if (dims) {
-          resolvedMediaByAssetId.set(asset.id, {
+        if (!dims) continue;
+        if (!smallest || buffer.length < smallest.buffer.length) {
+          smallest = { buffer, dims };
+        }
+        if (buffer.length <= MAX_RAW_BLOB_BYTES) {
+          return {
             type: 'rawBlob',
             bytesBase64: buffer.toString('base64'),
             mimeType: dims.mimeType,
             width: dims.width,
             height: dims.height,
-          });
-          placedDimsByAssetId.set(
-            asset.id,
-            computePlacedImageDimensions(dims.width, dims.height)
-          );
-          return;
+          };
         }
       } catch {
-        // fall through to thumbnailUrl if available
+        // try next smaller rendition
+      }
+    }
+    // If all fetched renditions exceeded MAX_RAW_BLOB_BYTES, prefer presigned thumbnailUrl when available
+    if (asset.thumbnailUrl?.startsWith('https://')) {
+      return null;
+    }
+    if (smallest) {
+      return {
+        type: 'rawBlob',
+        bytesBase64: smallest.buffer.toString('base64'),
+        mimeType: smallest.dims.mimeType,
+        width: smallest.dims.width,
+        height: smallest.dims.height,
+      };
+    }
+    return null;
+  }
+
+  if (needHighResFetch.length > 0 && aem) {
+    await mapWithConcurrency(needHighResFetch, 8, async (asset) => {
+      const rawItem = await fetchBoundedRawBlob(asset, 2048, 'print');
+      if (rawItem) {
+        resolvedMediaByAssetId.set(asset.id, rawItem);
+        placedDimsByAssetId.set(
+          asset.id,
+          computePlacedImageDimensions(rawItem.width, rawItem.height)
+        );
+        return;
       }
       if (asset.thumbnailUrl?.startsWith('https://')) {
         resolvedMediaByAssetId.set(asset.id, {
@@ -430,17 +473,26 @@ export async function exportContactSheetToFireflyBoard({
   srcParts.push(`${paginated.totalAssets} assets`);
   headerLines.push(srcParts.join('   ·   '));
 
-  // Group operations into self-contained batches of <= 20 operations (`$ref` only resolves within the same `/compose` call!)
-  // Packing full 20-op batches minimizes the number of LES coediting sessions opened on the board.
+  // Group operations into self-contained batches of <= 20 operations AND <= MAX_COMPOSE_BATCH_BYTES
+  // (`$ref` only resolves within the same `/compose` call!).
+  // Packing full 20-op batches minimizes LES coediting sessions while byte budgeting prevents HTTP 413.
   const batches = [];
   let currentBatch = [];
+  let currentBatchBytes = 128; // envelope overhead for `{"boardId":"...","operations":[]}`
 
   function pushOpPair(ops) {
-    if (currentBatch.length + ops.length > 20 && currentBatch.length > 0) {
+    const opsBytes = Buffer.byteLength(JSON.stringify(ops), 'utf8') + 2;
+    if (
+      currentBatch.length > 0 &&
+      (currentBatch.length + ops.length > MAX_COMPOSE_OPS ||
+        currentBatchBytes + opsBytes > MAX_COMPOSE_BATCH_BYTES)
+    ) {
       batches.push(currentBatch);
       currentBatch = [];
+      currentBatchBytes = 128;
     }
     currentBatch.push(...ops);
+    currentBatchBytes += opsBytes;
   }
 
   let cursorY = 0;
@@ -464,14 +516,14 @@ export async function exportContactSheetToFireflyBoard({
   // Optional header logo placed horizontally centered and top-aligned at y = 0 in the header
   if (header.logo?.assetId && aem) {
     try {
-      const { buffer } = await aem.fetchAssetThumbnailBuffer(
+      const logoItem = await fetchBoundedRawBlob(
         { id: header.logo.assetId, name: 'logo.png', approved: header.logo.tier === 'delivery' },
-        { targetPx: 600, quality: 'print' }
+        600,
+        'screen'
       );
-      const dims = readImageDimensions(buffer);
-      if (dims) {
-        const logoCardW = dims.width + 40;
-        const logoCardH = dims.height + 40;
+      if (logoItem) {
+        const logoCardW = logoItem.width + 40;
+        const logoCardH = logoItem.height + 40;
         const logoX = Math.max(0, Math.round((totalGridW - logoCardW) / 2));
         pushOpPair([
           {
@@ -488,15 +540,7 @@ export async function exportContactSheetToFireflyBoard({
           {
             type: 'addItemsToArtboard',
             artboardId: '$sheet_header_logo',
-            items: [
-              {
-                type: 'rawBlob',
-                bytesBase64: buffer.toString('base64'),
-                mimeType: dims.mimeType,
-                width: dims.width,
-                height: dims.height,
-              },
-            ],
+            items: [logoItem],
           },
         ]);
         cursorY = Math.max(cursorY, logoCardH + headerLineStep);
@@ -626,27 +670,17 @@ export async function exportContactSheetToFireflyBoard({
   let placedCards = 0;
   const warnings = [...paginated.warnings];
 
-  async function buildFallbackMediaItem(asset) {
+  async function buildFallbackMediaItem(asset, { compact = false } = {}) {
     if (!asset) return null;
+    if (compact && asset.thumbnailUrl?.startsWith('https://')) {
+      return {
+        type: 'presignedUrl',
+        urls: [asset.thumbnailUrl],
+      };
+    }
     if (aem) {
-      try {
-        const { buffer } = await aem.fetchAssetThumbnailBuffer(asset, {
-          targetPx: 1600,
-          quality: 'print',
-        });
-        const dims = readImageDimensions(buffer);
-        if (dims) {
-          return {
-            type: 'rawBlob',
-            bytesBase64: buffer.toString('base64'),
-            mimeType: dims.mimeType,
-            width: dims.width,
-            height: dims.height,
-          };
-        }
-      } catch {
-        // fall through
-      }
+      const rawItem = await fetchBoundedRawBlob(asset, compact ? 600 : 1600, compact ? 'screen' : 'print');
+      if (rawItem) return rawItem;
     }
     if (asset.thumbnailUrl?.startsWith('https://')) {
       return {
@@ -655,6 +689,64 @@ export async function exportContactSheetToFireflyBoard({
       };
     }
     return null;
+  }
+
+  async function retryMediaOpsIndividually(mediaOpsToRetry, entityIdByRef, { compactFallback = false } = {}) {
+    for (const mediaOp of mediaOpsToRetry) {
+      const cardRef = String(mediaOp.artboardId || '').replace(/^\$/, '');
+      const realArtboardId = entityIdByRef.get(cardRef);
+      if (!realArtboardId) continue;
+
+      let retrySucceeded = false;
+      let retryStatus = null;
+      try {
+        const retryRes = await composeFireflyBoard({
+          boardId,
+          operations: [
+            {
+              type: 'addItemsToArtboard',
+              artboardId: realArtboardId,
+              items: mediaOp.items,
+            },
+          ],
+          bearerToken,
+          docServiceUrl,
+          fetchImpl,
+        });
+        retrySucceeded = retryRes?.operationResults?.[0]?.status === 'success';
+      } catch (err) {
+        retrySucceeded = false;
+        retryStatus = err?.status || null;
+      }
+
+      if (!retrySucceeded) {
+        const asset = assetByCardRef.get(cardRef);
+        const fallbackItem = await buildFallbackMediaItem(asset, {
+          compact: compactFallback || retryStatus === 413,
+        });
+        if (fallbackItem) {
+          try {
+            await composeFireflyBoard({
+              boardId,
+              operations: [
+                {
+                  type: 'addItemsToArtboard',
+                  artboardId: realArtboardId,
+                  items: [fallbackItem],
+                },
+              ],
+              bearerToken,
+              docServiceUrl,
+              fetchImpl,
+            });
+          } catch {
+            if (asset?.name) {
+              warnings.push(`Skipped oversized image for "${asset.name}" on Firefly Board.`);
+            }
+          }
+        }
+      }
+    }
   }
 
   for (let bIdx = 0; bIdx < batches.length; bIdx++) {
@@ -667,86 +759,63 @@ export async function exportContactSheetToFireflyBoard({
     const addMediaOps = rawBatchOps.filter((op) => op.type === 'addItemsToArtboard');
     const batchOps = [...createOps, ...addMediaOps];
 
-    const res = await composeFireflyBoard({
-      boardId,
-      operations: batchOps,
-      bearerToken,
-      docServiceUrl,
-      fetchImpl,
-    });
+    let res;
+    let splitDueTo413 = false;
+    try {
+      res = await composeFireflyBoard({
+        boardId,
+        operations: batchOps,
+        bearerToken,
+        docServiceUrl,
+        fetchImpl,
+      });
+    } catch (err) {
+      if (err?.status === 413 && addMediaOps.length > 0) {
+        // Payload exceeded server HTTP limit: commit lightweight artboard frames first, then upload each image individually.
+        splitDueTo413 = true;
+        res =
+          createOps.length > 0
+            ? await composeFireflyBoard({
+                boardId,
+                operations: createOps,
+                bearerToken,
+                docServiceUrl,
+                fetchImpl,
+              })
+            : { operationResults: [], refs: {} };
+      } else {
+        throw err;
+      }
+    }
 
+    const executedOps = splitDueTo413 ? createOps : batchOps;
     const opResults = res?.operationResults || [];
     const entityIdByRef = new Map(Object.entries(res?.refs || {}));
-    for (let i = 0; i < batchOps.length; i++) {
-      const op = batchOps[i];
+    for (let i = 0; i < executedOps.length; i++) {
+      const op = executedOps[i];
       const opRes = opResults[i];
       if (op?.ref && opRes?.createdEntityIds?.[0]) {
         entityIdByRef.set(op.ref, opRes.createdEntityIds[0]);
       }
     }
 
-    // Check if any `addItemsToArtboard` operation failed (note: in `BoardSessionV2._placeItems`,
-    // a failed `addItemsToArtboard` can also leave an open transaction affecting subsequent `addItemsToArtboard` ops in the same batch).
-    const firstAddIdx = createOps.length;
-    let firstFailedAddOffset = -1;
-    for (let mIdx = 0; mIdx < addMediaOps.length; mIdx++) {
-      const r = opResults[firstAddIdx + mIdx];
-      if (r && r.status !== 'success') {
-        firstFailedAddOffset = mIdx;
-        break;
+    if (splitDueTo413) {
+      await retryMediaOpsIndividually(addMediaOps, entityIdByRef, { compactFallback: true });
+    } else {
+      // Check if any `addItemsToArtboard` operation failed (note: in `BoardSessionV2._placeItems`,
+      // a failed `addItemsToArtboard` can also leave an open transaction affecting subsequent `addItemsToArtboard` ops in the same batch).
+      const firstAddIdx = createOps.length;
+      let firstFailedAddOffset = -1;
+      for (let mIdx = 0; mIdx < addMediaOps.length; mIdx++) {
+        const r = opResults[firstAddIdx + mIdx];
+        if (r && r.status !== 'success') {
+          firstFailedAddOffset = mIdx;
+          break;
+        }
       }
-    }
 
-    if (firstFailedAddOffset !== -1) {
-      for (let mIdx = firstFailedAddOffset; mIdx < addMediaOps.length; mIdx++) {
-        const mediaOp = addMediaOps[mIdx];
-        const cardRef = String(mediaOp.artboardId || '').replace(/^\$/, '');
-        const realArtboardId = entityIdByRef.get(cardRef);
-        if (!realArtboardId) continue;
-
-        let retrySucceeded = false;
-        try {
-          const retryRes = await composeFireflyBoard({
-            boardId,
-            operations: [
-              {
-                type: 'addItemsToArtboard',
-                artboardId: realArtboardId,
-                items: mediaOp.items,
-              },
-            ],
-            bearerToken,
-            docServiceUrl,
-            fetchImpl,
-          });
-          retrySucceeded = retryRes?.operationResults?.[0]?.status === 'success';
-        } catch {
-          retrySucceeded = false;
-        }
-
-        if (!retrySucceeded) {
-          const asset = assetByCardRef.get(cardRef);
-          const fallbackItem = await buildFallbackMediaItem(asset);
-          if (fallbackItem) {
-            try {
-              await composeFireflyBoard({
-                boardId,
-                operations: [
-                  {
-                    type: 'addItemsToArtboard',
-                    artboardId: realArtboardId,
-                    items: [fallbackItem],
-                  },
-                ],
-                bearerToken,
-                docServiceUrl,
-                fetchImpl,
-              });
-            } catch {
-              // ignore final fallback error
-            }
-          }
-        }
+      if (firstFailedAddOffset !== -1) {
+        await retryMediaOpsIndividually(addMediaOps.slice(firstFailedAddOffset), entityIdByRef);
       }
     }
 

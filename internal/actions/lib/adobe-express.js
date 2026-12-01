@@ -79,6 +79,10 @@ const EXPRESS_BASE_URL =
 const EXPRESS_API_KEY = process.env.EXPRESS_API_KEY || 'aura_webapp';
 const PX_PER_IN = 96;
 const EXPRESS_TEXT_SCALE = 96 / 72; // 1.333333 — Express scales HzJSON text bounds & fontSize by 96/72 on import
+// Sensei `/services/v2/predict` enforces a strict 10,485,760-byte (10 MiB) limit on `document.json`.
+// Target <= 9.2 MB so multipart framing and JSON overhead always stay safely below the 10 MiB cap.
+const MAX_SENSEI_HZJSON_BYTES = 9_200_000;
+const MAX_LOGO_RAW_BYTES = 350 * 1024;
 
 function hexToArgb(hex, alpha = 255) {
   const clean = String(hex || '#ffffff').replace('#', '').trim();
@@ -873,6 +877,58 @@ export async function exportContactSheetToAdobeExpress({
   }
 
   const assetUrlMap = new Map();
+  const assetById = new Map(allAssets.map((a) => [a.id, a]));
+
+  function buildSignedUrlEntry(asset) {
+    if (!asset) return null;
+    const assetMime = String(asset.format || asset.mimeType || asset.values?.['dc:format'] || '').toLowerCase();
+    const webOriginal = /^(image\/jpeg|image\/jpg|image\/png|image\/webp)$/i.test(assetMime);
+    const useDownloadUrl =
+      webOriginal && asset.downloadUrl && /^https:\/\//i.test(asset.downloadUrl);
+    const candidateUrl = useDownloadUrl
+      ? asset.downloadUrl
+      : asset.thumbnailUrl && /^https:\/\//i.test(asset.thumbnailUrl)
+      ? asset.thumbnailUrl
+      : null;
+    if (!candidateUrl) return null;
+    const inferredMime = useDownloadUrl
+      ? assetMime === 'image/jpg'
+        ? 'image/jpeg'
+        : assetMime
+      : /\.png(\?|$)/i.test(candidateUrl)
+      ? 'image/png'
+      : 'image/jpeg';
+    return {
+      url: candidateUrl,
+      mimeType: inferredMime || 'image/jpeg',
+      width: asset.width,
+      height: asset.height,
+    };
+  }
+
+  function bufferToDataUriEntry(buffer, ext, fallbackWidth, fallbackHeight) {
+    const dims = readImageDimensions(buffer);
+    const isPng =
+      dims?.mimeType === 'image/png' ||
+      ext === 'png' ||
+      (buffer[0] === 0x89 && buffer[1] === 0x50);
+    const mimeType = isPng ? 'image/png' : 'image/jpeg';
+    return {
+      url: `data:${mimeType};base64,${buffer.toString('base64')}`,
+      mimeType,
+      width: dims?.width || fallbackWidth,
+      height: dims?.height || fallbackHeight,
+    };
+  }
+
+  // Scale initial thumbnail dimensions and per-asset raw byte cap by asset count so `document.json`
+  // stays well below Sensei's 10 MiB (10,485,760 bytes) input limit.
+  const initialTargetPx =
+    allAssets.length <= 20 ? 900 : allAssets.length <= 45 ? 600 : allAssets.length <= 90 ? 420 : 300;
+  const perAssetRawCap = Math.max(
+    40_000,
+    Math.min(450_000, Math.floor(6_200_000 / Math.max(1, allAssets.length)))
+  );
 
   // Embed asset images as `data:` URIs in HzJSON `resources` so the Sensei Headless HzJSON Importer
   // decodes and uploads them directly into ACP document storage (`rel: "resource"`) with zero external URL/CORS failures.
@@ -882,46 +938,37 @@ export async function exportContactSheetToAdobeExpress({
     async (asset) => {
       if (aem && typeof aem.fetchAssetThumbnailBuffer === 'function') {
         try {
-          const rend = await aem.fetchAssetThumbnailBuffer(asset, { targetPx: 900, quality: 'screen' });
+          let rend = await aem.fetchAssetThumbnailBuffer(asset, {
+            targetPx: initialTargetPx,
+            quality: 'screen',
+          });
+          if (rend?.buffer?.byteLength > perAssetRawCap && initialTargetPx > 320) {
+            try {
+              const smaller = await aem.fetchAssetThumbnailBuffer(asset, {
+                targetPx: Math.min(320, Math.round(initialTargetPx / 2)),
+                quality: 'screen',
+              });
+              if (smaller?.buffer?.byteLength > 0 && smaller.buffer.byteLength < rend.buffer.byteLength) {
+                rend = smaller;
+              }
+            } catch {
+              // keep initial rendition
+            }
+          }
           if (rend?.buffer?.byteLength > 0) {
-            const dims = readImageDimensions(rend.buffer);
-            const isPng = dims?.mimeType === 'image/png' || rend.ext === 'png' || (rend.buffer[0] === 0x89 && rend.buffer[1] === 0x50);
-            const mimeType = isPng ? 'image/png' : 'image/jpeg';
-            assetUrlMap.set(asset.id, {
-              url: `data:${mimeType};base64,${rend.buffer.toString('base64')}`,
-              mimeType,
-              width: dims?.width || asset.width,
-              height: dims?.height || asset.height,
-            });
+            assetUrlMap.set(
+              asset.id,
+              bufferToDataUriEntry(rend.buffer, rend.ext, asset.width, asset.height)
+            );
             return;
           }
         } catch {
           // fall through to signed URL fallback
         }
       }
-      const assetMime = String(asset.format || asset.mimeType || asset.values?.['dc:format'] || '').toLowerCase();
-      const webOriginal = /^(image\/jpeg|image\/jpg|image\/png|image\/webp)$/i.test(assetMime);
-      const useDownloadUrl =
-        webOriginal && asset.downloadUrl && /^https:\/\//i.test(asset.downloadUrl);
-      const candidateUrl = useDownloadUrl
-        ? asset.downloadUrl
-        : asset.thumbnailUrl && /^https:\/\//i.test(asset.thumbnailUrl)
-        ? asset.thumbnailUrl
-        : null;
-      if (candidateUrl) {
-        const inferredMime = useDownloadUrl
-          ? assetMime === 'image/jpg'
-            ? 'image/jpeg'
-            : assetMime
-          : /\.png(\?|$)/i.test(candidateUrl)
-          ? 'image/png'
-          : 'image/jpeg';
-        assetUrlMap.set(asset.id, {
-          url: candidateUrl,
-          mimeType: inferredMime || 'image/jpeg',
-          width: asset.width,
-          height: asset.height,
-        });
+      const signed = buildSignedUrlEntry(asset);
+      if (signed) {
+        assetUrlMap.set(asset.id, signed);
       }
     },
     async (done, total) => {
@@ -931,37 +978,135 @@ export async function exportContactSheetToAdobeExpress({
     }
   );
 
-  // Optional Brand Logo `data:` URI (with dimensions for aspect-ratio preservation)
+  // Optional Brand Logo `data:` URI (with dimensions for aspect-ratio preservation).
+  // Uses `quality: 'screen'` so unapproved PNG logos don't pull multi-megabyte originals into the 10 MiB Sensei payload.
   let logoResource = null;
   const logoCfg = paginated?.config?.header?.logo;
   if (logoCfg?.assetId && aem && typeof aem.fetchAssetThumbnailBuffer === 'function') {
     try {
-      const logoRend = await aem.fetchAssetThumbnailBuffer(
-        { id: logoCfg.assetId, name: logoCfg.path?.split('/').pop() || 'logo.png', approved: logoCfg.tier === 'delivery' },
-        { targetPx: 400, quality: 'print' }
-      );
-      if (logoRend?.buffer?.byteLength > 0) {
-        const dims = readImageDimensions(logoRend.buffer);
-        const isPng = dims?.mimeType === 'image/png' || logoRend.ext === 'png' || (logoRend.buffer[0] === 0x89 && logoRend.buffer[1] === 0x50);
-        const mimeType = isPng ? 'image/png' : 'image/jpeg';
-        logoResource = {
-          url: `data:${mimeType};base64,${logoRend.buffer.toString('base64')}`,
-          mimeType,
-          width: dims?.width || 120,
-          height: dims?.height || 36,
-        };
+      const logoAsset = {
+        id: logoCfg.assetId,
+        name: logoCfg.path?.split('/').pop() || 'logo.png',
+        approved: logoCfg.tier === 'delivery',
+      };
+      let logoRend = await aem.fetchAssetThumbnailBuffer(logoAsset, {
+        targetPx: 400,
+        quality: 'screen',
+      });
+      if (logoRend?.buffer?.byteLength > MAX_LOGO_RAW_BYTES) {
+        try {
+          const smallerLogo = await aem.fetchAssetThumbnailBuffer(logoAsset, {
+            targetPx: 240,
+            quality: 'screen',
+          });
+          if (
+            smallerLogo?.buffer?.byteLength > 0 &&
+            smallerLogo.buffer.byteLength < logoRend.buffer.byteLength
+          ) {
+            logoRend = smallerLogo;
+          }
+        } catch {
+          // keep initial logo rendition
+        }
+      }
+      if (logoRend?.buffer?.byteLength > 0 && logoRend.buffer.byteLength <= 500 * 1024) {
+        logoResource = bufferToDataUriEntry(logoRend.buffer, logoRend.ext, 120, 36);
       }
     } catch {
       // ignore logo failure
     }
   }
 
-  const hzJson = buildContactSheetHzJson({
+  let hzJson = buildContactSheetHzJson({
     paginated,
     model,
     assetUrlMap,
     logoResource,
   });
+  let hzJsonStr = JSON.stringify(hzJson);
+  let hzJsonBytes = Buffer.byteLength(hzJsonStr, 'utf8');
+
+  // Enforce Sensei's 10 MiB `document.json` limit by progressively slimming the largest embedded `data:` URIs:
+  //   1. Swap largest `data:` URIs to pre-signed HTTPS URLs when available (~200 B instead of hundreds of KB)
+  //   2. Re-fetch largest remaining `data:` URIs at compact 200px resolution
+  //   3. As a last resort, drop the logo or largest remaining `data:` URIs until strictly <= MAX_SENSEI_HZJSON_BYTES
+  if (hzJsonBytes > MAX_SENSEI_HZJSON_BYTES) {
+    const embeddedBySize = [...assetUrlMap.entries()]
+      .filter(([, entry]) => entry?.url?.startsWith('data:'))
+      .sort((a, b) => b[1].url.length - a[1].url.length);
+
+    let estBytes = hzJsonBytes;
+    let changed = false;
+
+    for (const [assetId, entry] of embeddedBySize) {
+      if (estBytes <= MAX_SENSEI_HZJSON_BYTES) break;
+      const signed = buildSignedUrlEntry(assetById.get(assetId));
+      if (signed) {
+        estBytes -= Math.max(0, entry.url.length - signed.url.length);
+        assetUrlMap.set(assetId, signed);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      hzJson = buildContactSheetHzJson({ paginated, model, assetUrlMap, logoResource });
+      hzJsonStr = JSON.stringify(hzJson);
+      hzJsonBytes = Buffer.byteLength(hzJsonStr, 'utf8');
+    }
+
+    if (hzJsonBytes > MAX_SENSEI_HZJSON_BYTES && aem && typeof aem.fetchAssetThumbnailBuffer === 'function') {
+      const remainingEmbedded = [...assetUrlMap.entries()]
+        .filter(([, entry]) => entry?.url?.startsWith('data:'))
+        .sort((a, b) => b[1].url.length - a[1].url.length);
+      let estAfterCompact = hzJsonBytes;
+      let compacted = false;
+      for (const [assetId, entry] of remainingEmbedded) {
+        if (estAfterCompact <= MAX_SENSEI_HZJSON_BYTES) break;
+        const asset = assetById.get(assetId);
+        if (!asset) continue;
+        try {
+          const tiny = await aem.fetchAssetThumbnailBuffer(asset, { targetPx: 200, quality: 'screen' });
+          if (tiny?.buffer?.byteLength > 0) {
+            const tinyEntry = bufferToDataUriEntry(tiny.buffer, tiny.ext, asset.width, asset.height);
+            if (tinyEntry.url.length < entry.url.length) {
+              estAfterCompact -= entry.url.length - tinyEntry.url.length;
+              assetUrlMap.set(assetId, tinyEntry);
+              compacted = true;
+            }
+          }
+        } catch {
+          // continue
+        }
+      }
+      if (compacted) {
+        hzJson = buildContactSheetHzJson({ paginated, model, assetUrlMap, logoResource });
+        hzJsonStr = JSON.stringify(hzJson);
+        hzJsonBytes = Buffer.byteLength(hzJsonStr, 'utf8');
+      }
+    }
+
+    if (hzJsonBytes > MAX_SENSEI_HZJSON_BYTES && logoResource) {
+      logoResource = null;
+      hzJson = buildContactSheetHzJson({ paginated, model, assetUrlMap, logoResource });
+      hzJsonStr = JSON.stringify(hzJson);
+      hzJsonBytes = Buffer.byteLength(hzJsonStr, 'utf8');
+    }
+
+    if (hzJsonBytes > MAX_SENSEI_HZJSON_BYTES) {
+      const stillEmbedded = [...assetUrlMap.entries()]
+        .filter(([, entry]) => entry?.url?.startsWith('data:'))
+        .sort((a, b) => b[1].url.length - a[1].url.length);
+      let estFinal = hzJsonBytes;
+      for (const [assetId, entry] of stillEmbedded) {
+        if (estFinal <= MAX_SENSEI_HZJSON_BYTES) break;
+        estFinal -= entry.url.length;
+        assetUrlMap.delete(assetId);
+      }
+      hzJson = buildContactSheetHzJson({ paginated, model, assetUrlMap, logoResource });
+      hzJsonStr = JSON.stringify(hzJson);
+      hzJsonBytes = Buffer.byteLength(hzJsonStr, 'utf8');
+    }
+  }
 
   const docTitle =
     paginated?.config?.header?.title || model?.sourceLabel || 'AEM Contact Sheet';
@@ -994,7 +1139,7 @@ export async function exportContactSheetToAdobeExpress({
   const form = new FormData();
   form.append(
     'document',
-    new Blob([JSON.stringify(hzJson)], { type: 'application/json' }),
+    new Blob([hzJsonStr], { type: 'application/json' }),
     'document.json'
   );
   form.append('contentAnalyzerRequests', JSON.stringify(contentAnalyzerRequests));
