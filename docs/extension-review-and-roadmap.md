@@ -47,15 +47,15 @@ _Compiled Dec 22, 2026._
 - **Location:** `internal/ui/cloud-canvas-slot.js`
 - **Implemented Fix:** Removed the unused `clusterProfiles` state and redundant `ims/organizations/v6` + `ims/account_cluster/v2` fetches on modal open.
 
-### Finding 4 — `ContactSheetDialog.js` Monolith Refactor (Priority 3)
-- **Location:** `src/shared-ui/components/ContactSheetDialog.js` (2,891 lines)
-- **Issue:** Inline CSS tokens, inspector sections, DAM folder/logo pickers, thumbnail batch loading, preset CRUD, and PDF byte-range streaming all live in a single component file, increasing cognitive load and regression risk.
-- **Target Fix:** Split into focused modules without changing behavior:
-  - `src/shared-ui/styles/dialogStyles.js` (CSS string)
-  - `src/shared-ui/hooks/useThumbnails.js` & `usePdfDownload.js`
-  - `src/shared-ui/components/LogoPicker.js`, `FolderPicker.js`, `WatermarkSection.js`, `InspectorRail.js`, `CompletionCard.js`
+### Finding 4 — `ContactSheetDialog.js` Monolith Refactor (Priority 3 — Implemented)
+- **Location:** `src/shared-ui/components/ContactSheetDialog.js` (reduced from 2,891 lines → 1,757 lines)
+- **Implemented Fix:** Extracted cohesive modules with zero behavior changes:
+  - `src/shared-ui/styles/contactSheetStyles.js` (`SPECTRUM_CSS`)
+  - `src/shared-ui/hooks/usePreviewThumbnails.js` (Delivery DM + Author batch thumbnail resolution)
+  - `src/shared-ui/hooks/usePdfDownload.js` (inline base64, State chunks, parallel 480 KB byte-range slices)
+  - `src/shared-ui/components/DialogStateViews.js` (`ResolvingView`, `ErrorView`, `GeneratingView`, `DoneView`)
+  - `src/shared-ui/components/WatermarkSection.js` (Watermark overlay & standalone preset controls)
 
-### Finding 5 — `scripts/with-demo-config.js` Post-Deploy Sequence Patch Fragility (Priority 4)
-- **Location:** `scripts/with-demo-config.js` (lines 66–94)
-- **Issue:** Hardcodes the list of secured actions (`['resolve', 'generate', 'status', 'browse', 'presets', 'prefs']`) to patch OpenWhisk sequence components after `aio app deploy`. Any new secured internal action must be added there, while any public OAuth callback action (`require-adobe-auth: false`) must be excluded.
-- **Target Fix:** Keep `ims-callback` explicitly outside the secured-action list and document why the sequence patch exists.
+### Finding 5 — `scripts/with-demo-config.js` Post-Deploy Sequence Patch Fragility (Priority 4 — Implemented)
+- **Location:** `scripts/with-demo-config.js`
+- **Implemented Fix:** Replaced the hardcoded action list with `extractSecuredWebActions(demoYaml)` which auto-discovers every `web: 'yes'` + `require-adobe-auth: true` action from `internal/app.config.demo.yaml` (automatically excluding public actions like `ims-callback` and non-web workers) and documented why the sequence patch exists.

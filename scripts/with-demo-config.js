@@ -28,6 +28,53 @@ if (args.length === 0) {
   process.exit(1);
 }
 
+/**
+ * Parse `internal/app.config.demo.yaml` and return all web actions annotated with `require-adobe-auth: true`.
+ * Public callbacks (such as `ims-callback` with `require-adobe-auth: false`) and non-web workers are excluded.
+ */
+function extractSecuredWebActions(yamlText) {
+  const secured = [];
+  let inActions = false;
+  let currentAction = null;
+  let isWeb = false;
+  let requiresAuth = false;
+
+  const flush = () => {
+    if (currentAction && isWeb && requiresAuth) {
+      secured.push(currentAction);
+    }
+  };
+
+  for (const line of String(yamlText || '').split('\n')) {
+    if (/^\s{8}actions:\s*$/.test(line)) {
+      inActions = true;
+      continue;
+    }
+    if (inActions && /^\S/.test(line)) {
+      flush();
+      inActions = false;
+      currentAction = null;
+      continue;
+    }
+    if (!inActions) continue;
+
+    const actionMatch = line.match(/^\s{10}([a-zA-Z0-9_-]+):\s*$/);
+    if (actionMatch) {
+      flush();
+      currentAction = actionMatch[1];
+      isWeb = false;
+      requiresAuth = false;
+      continue;
+    }
+    if (currentAction) {
+      if (/^\s+web:\s*['"]?yes['"]?\s*$/.test(line)) isWeb = true;
+      if (/^\s+require-adobe-auth:\s*true\s*$/.test(line)) requiresAuth = true;
+    }
+  }
+  flush();
+  return secured;
+}
+
 const originalYaml = fs.readFileSync(mainConfigPath, 'utf8');
 const demoYaml = fs.readFileSync(demoConfigPath, 'utf8');
 const originalSlot = fs.readFileSync(mainSlotPath, 'utf8');
@@ -64,10 +111,14 @@ try {
   exitCode = res.status ?? 1;
 
   if (exitCode === 0 && args[0] === 'deploy' && fs.existsSync(demoWorkspaceJson)) {
+    // Workaround for `aio app deploy` wrapping secured actions in a multi-component OpenWhisk sequence
+    // (validator + `__secured_<act>`). In the demo namespace we keep only `__secured_<act>` for every
+    // manifest action with `web: 'yes'` and `require-adobe-auth: true` (excluding public actions like `ims-callback`).
     const ns = JSON.parse(fs.readFileSync(demoWorkspaceJson, 'utf8'))?.project?.workspace?.details?.runtime?.namespaces?.[0];
-    if (ns?.name && ns?.auth) {
+    const securedActions = extractSecuredWebActions(demoYaml);
+    if (ns?.name && ns?.auth && securedActions.length > 0) {
       const auth = 'Basic ' + Buffer.from(ns.auth).toString('base64');
-      for (const act of ['resolve', 'generate', 'status', 'browse', 'presets', 'prefs']) {
+      for (const act of securedActions) {
         try {
           const getRes = await fetch(`https://adobeioruntime.net/api/v1/namespaces/${ns.name}/actions/contactsheet/${act}`, {
             headers: { Authorization: auth },
