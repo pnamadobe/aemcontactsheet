@@ -1,6 +1,6 @@
 {
   "name": "aem-contact-sheet",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Adobe App Builder extension for AEM Assets View and Content Hub to generate customizable PDF Contact Sheets.",
   "license": "Apache-2.0",
   "private": true,
