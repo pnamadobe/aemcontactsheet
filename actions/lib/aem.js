@@ -387,17 +387,18 @@ export function createAemClient({
    * 1. Approved + published -> Delivery Dynamic Media on-the-fly JPEG (`?width={targetPx}&quality={q}`)
    * 2. Unapproved Author -> static rendition (`cq5dam.thumbnail.319.319.png` or `cq5dam.web.1280.1280.jpeg`)
    */
-  async function fetchAssetThumbnailBuffer(asset, { targetPx = 350, quality = 'screen' } = {}) {
+  async function fetchAssetThumbnailBuffer(asset, { targetPx = 350, quality = 'screen', preferJpeg = false } = {}) {
     const seoName = (asset.name || 'image').replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '-') || 'image';
     const jpgQuality = quality === 'print' ? 82 : 75;
     const isPngAsset =
       String(asset.format || '').toLowerCase().includes('png') || /\.png$/i.test(asset.name || '');
+    const usePng = isPngAsset && !preferJpeg;
 
     if (asset.approved || asset.published) {
       try {
-        const deliveryExt = isPngAsset ? 'png' : 'jpg';
-        const deliveryMime = isPngAsset ? 'image/png' : 'image/jpeg';
-        const query = isPngAsset
+        const deliveryExt = usePng ? 'png' : 'jpg';
+        const deliveryMime = usePng ? 'image/png' : 'image/jpeg';
+        const query = usePng
           ? { width: targetPx }
           : { width: targetPx, quality: jpgQuality };
         const buf = await requestBuffer(
@@ -413,7 +414,7 @@ export function createAemClient({
 
     // Author static rendition path:
     // Use `asset.thumbnailUrl` (pre-signed blob URL for `cq5dam.thumbnail.319.319.png` ~60–110 KB, which preserves PNG alpha transparency!)
-    if ((quality === 'screen' || isPngAsset) && asset.thumbnailUrl) {
+    if ((quality === 'screen' || usePng) && asset.thumbnailUrl) {
       try {
         const res = await fetchImpl(asset.thumbnailUrl);
         if (res.ok) {
@@ -427,7 +428,7 @@ export function createAemClient({
 
     // For PNG assets in print quality (or without thumbnailUrl), preserve alpha transparency by preferring PNG renditions
     // (and original PNG if <= 4 MB) over `cq5dam.web.1280.1280.jpeg` (which flattens alpha onto a solid background).
-    if (isPngAsset && quality === 'print' && (!asset.size || asset.size <= 4_000_000)) {
+    if (usePng && quality === 'print' && (!asset.size || asset.size <= 4_000_000)) {
       try {
         const origBuf = await fetchAssetOriginalBuffer(asset.id, asset.name || `${seoName}.png`);
         if (origBuf && origBuf[0] === 0x89 && origBuf[1] === 0x50) {
@@ -439,7 +440,7 @@ export function createAemClient({
     }
 
     const candidates =
-      isPngAsset || quality === 'screen'
+      usePng || quality === 'screen'
         ? [
             { name: 'cq5dam.thumbnail.319.319.png', ext: 'png', mime: 'image/png' },
             { name: 'cq5dam.thumbnail.140.100.png', ext: 'png', mime: 'image/png' },

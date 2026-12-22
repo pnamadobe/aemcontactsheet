@@ -51,6 +51,7 @@ export async function main(params = {}) {
       inlineModel: model || null,
       config,
       outputFormat: params.outputFormat || config?.output?.format || 'pdf', // 'pdf' | 'boards' | 'express'
+      boardsProfileId: params.boardsProfileId || null,
       boardsBearerToken: params.boardsBearerToken || null,
       boardsShareEmail: params.boardsShareEmail || null,
       tier,
@@ -69,6 +70,8 @@ export async function main(params = {}) {
         AEM_TECH_CLIENT_ID: params.AEM_TECH_CLIENT_ID || process.env.AEM_TECH_CLIENT_ID,
         AEM_TECH_CLIENT_SECRET: params.AEM_TECH_CLIENT_SECRET || process.env.AEM_TECH_CLIENT_SECRET,
         AEM_TECH_SCOPES: params.AEM_TECH_SCOPES || process.env.AEM_TECH_SCOPES,
+        CROSS_ORG_IMS_CLIENT_ID: params.CROSS_ORG_IMS_CLIENT_ID || process.env.CROSS_ORG_IMS_CLIENT_ID,
+        CROSS_ORG_IMS_CLIENT_SECRET: params.CROSS_ORG_IMS_CLIENT_SECRET || process.env.CROSS_ORG_IMS_CLIENT_SECRET,
       });
       return jsonResponse(200, { ...doneJob, jobId: doneJob.id || jobId });
     }

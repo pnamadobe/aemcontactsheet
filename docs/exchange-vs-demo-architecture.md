@@ -59,7 +59,8 @@ By isolating all Firefly Boards and Adobe Express UI code inside `internal/ui/cl
 | **App Builder Manifest** | `app.config.yaml` | `internal/app.config.demo.yaml` |
 | **`POST /generate` Action** | `actions/generate/index.js` (`outputFormat: 'pdf'` only) | `internal/actions/generate/index.js` (`'pdf' \| 'boards' \| 'express'`) |
 | **`generate-worker` Action** | `actions/generate-worker/index.js` (PDF pipeline only) | `internal/actions/generate-worker/index.js` (Boards & Express + delegates PDF to `actions/generate-worker/index.js`) |
-| **`GET/PUT /prefs` Action** | `actions/prefs/index.js` (`lastOutputFolder`, `lastLogo`) | `internal/actions/prefs/index.js` (adds `savedBoardsProfiles`, `defaultBoardsProfileId`) |
+| **`GET/PUT /prefs` Action** | `actions/prefs/index.js` (`lastOutputFolder`, `lastLogo`) | `internal/actions/prefs/index.js` (+ server-side `savedBoardsProfiles` & OAuth popup orchestration) |
+| **Cross-Org OAuth Callback** | _Excluded_ | `internal/actions/ims-callback/index.js` + `internal/actions/lib/ims-oauth.js` (`require-adobe-auth: false`) |
 | **Firefly Boards Client** | _Excluded_ | `internal/actions/lib/firefly-boards.js` |
 | **Adobe Express (`HzJSON`) Client** | _Excluded_ | `internal/actions/lib/adobe-express.js` |
 | **UI Cloud-Canvas Hook & Controls** | `src/shared-ui/cloud-canvas-slot.js` (no-op stub) | `internal/ui/cloud-canvas-slot.js` (top-bar buttons, Target IMS Org switcher, completion cards) |
@@ -92,6 +93,10 @@ The build fails with a non-zero exit code if any of the following internal patte
 | `cs_saved_boards_profiles` | Demo saved token profiles in `localStorage` |
 | `savedBoardsProfiles` | Demo saved token profiles in `prefs` |
 | `boardsBearerToken` | Demo Boards/Express token parameter |
+| `boardsProfileId` | Demo server-side cross-org profile ID parameter |
+| `CROSS_ORG_IMS_CLIENT_ID` | Demo cross-org OAuth client ID env var |
+| `ims-callback` | Demo cross-org OAuth callback action |
+| `cs-ims-auth-complete` | Demo cross-org OAuth popup message type |
 | `internal/actions` | Reference to internal-only action path |
 | `p59602-e520244` | Hardcoded internal demo AEM environment hostname |
 | `767251-547dimsquid` | Hardcoded internal demo App Builder runtime namespace |

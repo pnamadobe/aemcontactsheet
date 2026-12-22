@@ -41,6 +41,8 @@ application:
               LOG_LEVEL: info
               DEFAULT_AEM_HOST: https://author-p59602-e520244.adobeaemcloud.com
               DEFAULT_DELIVERY_HOST: https://delivery-p59602-e520244.adobeaemcloud.com
+              CROSS_ORG_IMS_CLIENT_ID: $CROSS_ORG_IMS_CLIENT_ID
+              CROSS_ORG_IMS_CLIENT_SECRET: $CROSS_ORG_IMS_CLIENT_SECRET
             annotations:
               require-adobe-auth: true
               final: true
@@ -60,6 +62,8 @@ application:
               AEM_TECH_CLIENT_ID: $AEM_TECH_CLIENT_ID
               AEM_TECH_CLIENT_SECRET: $AEM_TECH_CLIENT_SECRET
               AEM_TECH_SCOPES: $AEM_TECH_SCOPES
+              CROSS_ORG_IMS_CLIENT_ID: $CROSS_ORG_IMS_CLIENT_ID
+              CROSS_ORG_IMS_CLIENT_SECRET: $CROSS_ORG_IMS_CLIENT_SECRET
           status:
             function: actions/status/index.js
             web: 'yes'
@@ -107,8 +111,27 @@ application:
               memorySize: 256
             inputs:
               LOG_LEVEL: info
+              CROSS_ORG_IMS_CLIENT_ID: $CROSS_ORG_IMS_CLIENT_ID
+              CROSS_ORG_IMS_CLIENT_SECRET: $CROSS_ORG_IMS_CLIENT_SECRET
+              CROSS_ORG_IMS_SCOPES: $CROSS_ORG_IMS_SCOPES
+              CROSS_ORG_IMS_REDIRECT_URI: $CROSS_ORG_IMS_REDIRECT_URI
             annotations:
               require-adobe-auth: true
+              final: true
+          ims-callback:
+            function: internal/actions/ims-callback/index.js
+            web: 'yes'
+            runtime: nodejs:22
+            limits:
+              timeout: 30000
+              memorySize: 256
+            inputs:
+              LOG_LEVEL: info
+              CROSS_ORG_IMS_CLIENT_ID: $CROSS_ORG_IMS_CLIENT_ID
+              CROSS_ORG_IMS_CLIENT_SECRET: $CROSS_ORG_IMS_CLIENT_SECRET
+              CROSS_ORG_IMS_REDIRECT_URI: $CROSS_ORG_IMS_REDIRECT_URI
+            annotations:
+              require-adobe-auth: false
               final: true
 
 extensions:

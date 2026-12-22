@@ -10,6 +10,8 @@ import {
   exportContactSheetToAdobeExpress,
   parseSenseiStatusResponse,
 } from '../actions/lib/adobe-express.js';
+import { main as prefsMain } from '../actions/prefs/index.js';
+import { main as imsCallbackMain } from '../actions/ims-callback/index.js';
 import { buildSheetModel, createDefaultConfig, paginate } from '../../packages/core/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -505,4 +507,186 @@ test('exportContactSheetToAdobeExpress keeps document.json strictly below Sensei
     uploadedDocBytes <= 9_200_000,
     `Expected Sensei document.json <= 9.2 MB, got ${uploadedDocBytes} bytes`
   );
+});
+
+test('Cross-IMS-Org OAuth 2.0 + PKCE popup flow stores tokens server-side, enforces ownership, and silently refreshes', async () => {
+  process.env.CONTACTSHEET_LOCAL_STORE = '1';
+
+  function makeFakeJwt(claims) {
+    const hdr = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+    const body = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    return `${hdr}.${body}.sig`;
+  }
+
+  const callerToken = makeFakeJwt({
+    org: 'CALLER_ORG@AdobeOrg',
+    user_id: 'caller-user-1',
+    email: 'caller@adobe.com',
+  });
+  const otherCallerToken = makeFakeJwt({
+    org: 'CALLER_ORG@AdobeOrg',
+    user_id: 'attacker-user-2',
+    email: 'other@adobe.com',
+  });
+  const targetAccessToken = makeFakeJwt({
+    org: 'TARGET_CREATIVE_ORG@AdobeOrg',
+    user_id: 'target-user-9',
+    email: 'target@creative.com',
+    created_at: Date.now() - 10_000,
+    expires_in: 86_400_000,
+  });
+  const refreshedAccessToken = makeFakeJwt({
+    org: 'TARGET_CREATIVE_ORG@AdobeOrg',
+    user_id: 'target-user-9',
+    email: 'target@creative.com',
+    created_at: Date.now(),
+    expires_in: 86_400_000,
+  });
+
+  const oauthEnv = {
+    CROSS_ORG_IMS_CLIENT_ID: 'test-cross-org-client',
+    CROSS_ORG_IMS_CLIENT_SECRET: 'test-cross-org-secret',
+    CROSS_ORG_IMS_REDIRECT_URI: 'https://767251-547dimsquid.adobeioruntime.net/api/v1/web/contactsheet/ims-callback',
+  };
+
+  let tokenExchangeBody = '';
+  let refreshCalled = false;
+  const fakeOAuthFetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    if (urlStr.includes('/ims/token/v3')) {
+      const bodyStr = String(init.body || '');
+      if (bodyStr.includes('grant_type=authorization_code')) {
+        tokenExchangeBody = bodyStr;
+        return new Response(
+          JSON.stringify({
+            access_token: targetAccessToken,
+            refresh_token: 'rt-secret-123',
+            expires_in: 86400,
+            token_type: 'bearer',
+          }),
+          { status: 200 }
+        );
+      }
+      if (bodyStr.includes('grant_type=refresh_token')) {
+        refreshCalled = true;
+        return new Response(
+          JSON.stringify({
+            access_token: refreshedAccessToken,
+            refresh_token: 'rt-secret-456',
+            expires_in: 86400,
+            token_type: 'bearer',
+          }),
+          { status: 200 }
+        );
+      }
+    }
+    if (urlStr.includes('/ims/organizations/v6')) {
+      return new Response(
+        JSON.stringify([
+          { orgRef: { ident: 'TARGET_CREATIVE_ORG', authSrc: 'AdobeOrg' }, orgName: 'Creative Studio Org' },
+        ]),
+        { status: 200 }
+      );
+    }
+    if (urlStr.includes('/ims/profile/v1')) {
+      return new Response(
+        JSON.stringify({ email: 'target@creative.com', displayName: 'Target User' }),
+        { status: 200 }
+      );
+    }
+    return new Response('Not found', { status: 404 });
+  };
+
+  // 1. Start OAuth popup flow
+  const startRes = await prefsMain({
+    __ow_method: 'POST',
+    __ow_headers: { authorization: `Bearer ${callerToken}` },
+    action: 'start_oauth',
+    prompt: 'select_account',
+    ...oauthEnv,
+  });
+  assert.equal(startRes.statusCode, 200);
+  assert.ok(startRes.body.state);
+  const authUrl = new URL(startRes.body.authorizeUrl);
+  assert.equal(authUrl.searchParams.get('client_id'), 'test-cross-org-client');
+  assert.equal(authUrl.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal(authUrl.searchParams.get('prompt'), 'select_account');
+  assert.equal(authUrl.searchParams.get('state'), startRes.body.state);
+
+  // 2. Callback exchanges authorization code + PKCE verifier and returns self-closing HTML
+  const cbRes = await imsCallbackMain({
+    state: startRes.body.state,
+    code: 'auth-code-xyz',
+    ...oauthEnv,
+    fetchImpl: fakeOAuthFetch,
+  });
+  assert.equal(cbRes.statusCode, 200);
+  assert.ok(cbRes.body.includes('cs-ims-auth-complete'));
+  assert.ok(cbRes.body.includes('Creative Studio Org'));
+  assert.ok(tokenExchangeBody.includes('code_verifier='));
+  assert.ok(tokenExchangeBody.includes('code=auth-code-xyz'));
+
+  // 3. Another user cannot claim this OAuth state
+  const hijackRes = await prefsMain({
+    __ow_method: 'GET',
+    __ow_headers: { authorization: `Bearer ${otherCallerToken}` },
+    authState: startRes.body.state,
+    ...oauthEnv,
+  });
+  assert.equal(hijackRes.statusCode, 403);
+
+  // 4. Original caller polls GET /prefs?authState=... and receives sanitized profile (no raw tokens!)
+  const pollRes = await prefsMain({
+    __ow_method: 'GET',
+    __ow_headers: { authorization: `Bearer ${callerToken}` },
+    authState: startRes.body.state,
+    ...oauthEnv,
+  });
+  assert.equal(pollRes.statusCode, 200);
+  assert.equal(pollRes.body.status, 'complete');
+  assert.equal(pollRes.body.profile.name, 'Creative Studio Org (target@creative.com)');
+  assert.equal(pollRes.body.profile.hasRefreshToken, true);
+  assert.equal(pollRes.body.profile.token, undefined);
+  assert.equal(pollRes.body.profile.refreshToken, undefined);
+  assert.equal(pollRes.body.oauthConfigured, true);
+
+  // 5. Simulate expired access token and verify silent refresh on GET /prefs
+  const expiredToken = makeFakeJwt({
+    org: 'TARGET_CREATIVE_ORG@AdobeOrg',
+    created_at: Date.now() - 100_000_000,
+    expires_in: 1000,
+  });
+  await prefsMain({
+    __ow_method: 'PUT',
+    __ow_headers: { authorization: `Bearer ${callerToken}` },
+    savedBoardsProfiles: [
+      {
+        id: pollRes.body.profile.id,
+        name: pollRes.body.profile.name,
+        orgId: 'TARGET_CREATIVE_ORG@AdobeOrg',
+        email: 'target@creative.com',
+        token: expiredToken,
+        refreshToken: 'rt-secret-123',
+        expiresAt: Date.now() - 1000,
+        authMethod: 'oauth',
+        tokenExpired: true,
+      },
+    ],
+    ...oauthEnv,
+  });
+
+  const refreshedPrefsRes = await prefsMain({
+    __ow_method: 'GET',
+    __ow_headers: { authorization: `Bearer ${callerToken}` },
+    ...oauthEnv,
+    fetchImpl: fakeOAuthFetch,
+  });
+  assert.equal(refreshedPrefsRes.statusCode, 200);
+  assert.equal(refreshCalled, true);
+  const refreshedProf = refreshedPrefsRes.body.savedBoardsProfiles.find(
+    (p) => p.id === pollRes.body.profile.id
+  );
+  assert.equal(refreshedProf.tokenExpired, false);
+  assert.equal(refreshedProf.token, undefined);
+  assert.equal(refreshedProf.refreshToken, undefined);
 });

@@ -1,0 +1,61 @@
+# AEM Assets Contact Sheets — Extension Review & Improvement Roadmap
+
+_Compiled Dec 22, 2026._
+
+---
+
+## 1. Strengths & Verified Foundations
+
+- **Clean Adobe Exchange vs. Internal Demo Separation:**
+  - `src/shared-ui/cloud-canvas-slot.js` acts as a zero-footprint no-op stub for the public Exchange build, while `scripts/with-demo-config.js` swaps in `internal/ui/cloud-canvas-slot.js` and `internal/app.config.demo.yaml` for internal demos.
+  - `scripts/check-exchange.js` enforces zero leakage of internal endpoints, client IDs, or demo namespaces across `src/`, `actions/`, `packages/`, `dist/`, and `npm pack --dry-run`.
+- **Multi-Tenant & Security Hygiene (Public Exchange Build):**
+  - `actions/lib/utils.js` validates AEM hosts against a strict SSRF allowlist (`*.adobeaemcloud.com`, `*.adobecqms.net`, plus optional `ALLOWED_AEM_HOSTS`).
+  - `userHash` is always derived server-side from JWT claims (`imsOrg` + `userId`), preventing caller impersonation.
+  - `actions/status/index.js` verifies job and PDF chunk ownership before returning results.
+  - Workspace credentials (`547DimSquid-*.json`, `aemcontactsheets-*.json`, `.env`) are `.gitignore`d and excluded from `package.json` `files`.
+- **AEM Runtime & UX Resilience:**
+  - Unified Assets View + Content Hub entry point (`src/shared-ui/unified-entry.js`) with Content Hub fast-init timeout guards.
+  - Read-only AEM fallback, `<1s` byte-range PDF streaming, and `COOP`-aware sandboxed-iframe handling.
+  - All 22 unit/integration tests (`npm run test:all`) pass.
+
+---
+
+## 2. Actionable Findings to Address
+
+### Finding 1 — Cross–IMS Org Authentication UX (Priority 1 — Implemented)
+- **Location:** `internal/actions/lib/ims-oauth.js`, `internal/actions/ims-callback/index.js`, `internal/actions/prefs/index.js`, `internal/actions/generate-worker/index.js`, `internal/ui/cloud-canvas-slot.js`
+- **Issue:** Users previously had to open a separate Firefly Boards or Adobe Express tab, open DevTools Console, run `copy(window.adobeIMS.getAccessToken().token)`, and paste the raw Bearer token back into the extension. Tokens expired every 24h (or earlier on `aio auth login --force`) with no refresh mechanism.
+- **Live IMS Probe Results (Dec 22, 2026):**
+  - **COOP / Sandboxed Iframe Popup:** Verified `ims-na1.adobelogin.com/ims/authorize/v2` and `auth.services.adobe.com` do **not** enforce `Cross-Origin-Opener-Policy: same-origin` (only `cross-origin-opener-policy-report-only`), so `window.open(...)` works cleanly from AEM Assets View's sandboxed modal iframe.
+  - **IMS Dynamic Client Registration (`POST https://ims-na1.adobelogin.com/ims/register`):** Tested live — returns `201 Created` for `http://localhost:8080/callback` (local MCP clients), but returns `400 invalid_redirect_uri` for remote `https://*.adobeioruntime.net` and `https://*.adobeio-static.net` callback URLs. Therefore, hosted App Builder popup login requires an **OAuth Web App / Single-Page App credential** in Adobe Developer Console (`CROSS_ORG_IMS_CLIENT_ID`, optional `CROSS_ORG_IMS_CLIENT_SECRET`) with `https://<namespace>.adobeioruntime.net/api/v1/web/contactsheet/ims-callback` registered as a Redirect URI.
+  - **Scope Normalization (`/ims/fromSusi`):** Verified that spaces after commas in `CROSS_ORG_IMS_SCOPES` cause `/ims/fromSusi` to fail with a generic error; `normalizeScopes()` now strips whitespace around commas automatically.
+  - **Enterprise Third-Party App Policy:** Verified live against Adobe Corp that enterprise IMS Orgs with **Admin Console → Block third-party applications** enabled reject OAuth `client_id`s owned by an external org (*"Your organization does not allow access to third party applications."*). For split-org customers (AEM in Org A, Creative Cloud in Org B), the customer admin must create the OAuth Web App credential **inside Org B (their Creative Cloud IMS Org)** or explicitly allowlist the `client_id` in Org B's Admin Console. When Org A already has Creative Cloud, **Current AEM Org + Auto-share link** works with zero extra login.
+- **Implemented Fix:**
+  - Added OAuth 2.0 + PKCE (`S256`) popup flow with `prompt=select_account` (plus a **Switch Account** `prompt=login` button) via `POST /prefs` (`action: 'start_oauth'`) + public callback `internal/actions/ims-callback/index.js` + `postMessage` & `GET /prefs?authState=<state>` polling.
+  - Added `offline_access` (`refresh_token`) silent token refresh in `prefs` and `generate-worker`.
+  - Kept manual token paste collapsed under *"Advanced: Paste token manually"*.
+
+### Finding 2 — Browser Storage of Raw Cross-Org Bearer Tokens (Priority 1 — Implemented)
+- **Location:** `internal/ui/cloud-canvas-slot.js`, `internal/actions/prefs/index.js`, `internal/actions/generate-worker/index.js`
+- **Implemented Fix:**
+  - Removed `localStorage` persistence of raw cross-org tokens (`cs_saved_boards_profiles` is actively cleared on mount).
+  - `prefs` strips `token` and `refreshToken` via `sanitizeProfile()` before returning profiles to the browser.
+  - `generate` / `generate-worker` resolves `boardsProfileId` server-side from `prefs/{orgId}/{userHash}.json`.
+
+### Finding 3 — Dead `clusterProfiles` IMS Network Calls on Every Modal Open (Priority 2 — Implemented)
+- **Location:** `internal/ui/cloud-canvas-slot.js`
+- **Implemented Fix:** Removed the unused `clusterProfiles` state and redundant `ims/organizations/v6` + `ims/account_cluster/v2` fetches on modal open.
+
+### Finding 4 — `ContactSheetDialog.js` Monolith Refactor (Priority 3)
+- **Location:** `src/shared-ui/components/ContactSheetDialog.js` (2,891 lines)
+- **Issue:** Inline CSS tokens, inspector sections, DAM folder/logo pickers, thumbnail batch loading, preset CRUD, and PDF byte-range streaming all live in a single component file, increasing cognitive load and regression risk.
+- **Target Fix:** Split into focused modules without changing behavior:
+  - `src/shared-ui/styles/dialogStyles.js` (CSS string)
+  - `src/shared-ui/hooks/useThumbnails.js` & `usePdfDownload.js`
+  - `src/shared-ui/components/LogoPicker.js`, `FolderPicker.js`, `WatermarkSection.js`, `InspectorRail.js`, `CompletionCard.js`
+
+### Finding 5 — `scripts/with-demo-config.js` Post-Deploy Sequence Patch Fragility (Priority 4)
+- **Location:** `scripts/with-demo-config.js` (lines 66–94)
+- **Issue:** Hardcodes the list of secured actions (`['resolve', 'generate', 'status', 'browse', 'presets', 'prefs']`) to patch OpenWhisk sequence components after `aio app deploy`. Any new secured internal action must be added there, while any public OAuth callback action (`require-adobe-auth: false`) must be excluded.
+- **Target Fix:** Keep `ims-callback` explicitly outside the secured-action list and document why the sequence patch exists.

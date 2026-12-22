@@ -2,12 +2,68 @@
 // cloud-canvas exports, and delegates PDF contact-sheet rendering to `actions/generate-worker/index.js`.
 import { paginate } from '../../../packages/core/layout.js';
 import { createAemClient } from '../../../actions/lib/aem.js';
-import { loadJob, readFileObject, saveJob } from '../../../actions/lib/store.js';
+import { loadJob, readFileObject, saveJob, writeFileObject } from '../../../actions/lib/store.js';
 import { main as pdfGenerateWorkerMain, buildPdfFileName } from '../../../actions/generate-worker/index.js';
 import { exportContactSheetToFireflyBoard } from '../lib/firefly-boards.js';
 import { exportContactSheetToAdobeExpress } from '../lib/adobe-express.js';
+import { ensureValidProfileToken, getOAuthConfig } from '../lib/ims-oauth.js';
 
 export { buildPdfFileName };
+
+async function resolveTargetBearerToken({ params, auth, fetchImpl }) {
+  const explicit = String(params.boardsBearerToken || '').trim().replace(/^Bearer\s+/i, '');
+  if (explicit) return explicit;
+
+  const profileId = String(params.boardsProfileId || '').trim();
+  if (!profileId || !auth?.imsOrg || !auth?.userHash) {
+    return auth.bearerToken;
+  }
+
+  const fileKey = `prefs/${auth.imsOrg}/${auth.userHash}.json`;
+  const raw = await readFileObject(fileKey, true);
+  if (!raw) {
+    const err = new Error('Saved Target IMS Org profile was not found. Please sign in again.');
+    err.code = 'TOKEN_EXPIRED';
+    err.retryable = false;
+    throw err;
+  }
+
+  const prefs = JSON.parse(raw);
+  const profiles = Array.isArray(prefs.savedBoardsProfiles) ? prefs.savedBoardsProfiles : [];
+  const idx = profiles.findIndex((p) => p.id === profileId);
+  if (idx < 0 || !profiles[idx]?.token) {
+    const err = new Error('Saved Target IMS Org profile was not found. Please sign in again.');
+    err.code = 'TOKEN_EXPIRED';
+    err.retryable = false;
+    throw err;
+  }
+
+  const oauthCfg = getOAuthConfig(params);
+  const { profile: checked, refreshed } = await ensureValidProfileToken(profiles[idx], {
+    oauthConfig: oauthCfg,
+    validateRemote: false,
+    fetchImpl,
+  });
+
+  if (refreshed) {
+    profiles[idx] = checked;
+    await writeFileObject(
+      fileKey,
+      JSON.stringify({ ...prefs, savedBoardsProfiles: profiles, updatedAt: new Date().toISOString() }, null, 2)
+    );
+  }
+
+  if (checked.tokenExpired) {
+    const err = new Error(
+      `Your session for "${checked.name}" has expired — please click "Sign in" in Target IMS Org to refresh it.`
+    );
+    err.code = 'TOKEN_EXPIRED';
+    err.retryable = false;
+    throw err;
+  }
+
+  return checked.token;
+}
 
 export async function main(params = {}) {
   const {
@@ -61,12 +117,14 @@ export async function main(params = {}) {
       fetchImpl,
     });
 
+    const targetToken = await resolveTargetBearerToken({ params, auth, fetchImpl });
+
     if (outputFormat === 'boards') {
       const boardRes = await exportContactSheetToFireflyBoard({
         model,
         config,
         aem,
-        bearerToken: String(params.boardsBearerToken || '').trim().replace(/^Bearer\s+/i, '') || auth.bearerToken,
+        bearerToken: targetToken,
         shareEmail: params.boardsShareEmail || auth.userEmail || null,
         fetchImpl,
         onProgress: async (done, total) => {
@@ -90,8 +148,6 @@ export async function main(params = {}) {
     }
 
     // outputFormat === 'express'
-    const targetToken =
-      String(params.boardsBearerToken || '').trim().replace(/^Bearer\s+/i, '') || auth.bearerToken;
     const shareEmails = [params.boardsShareEmail, auth.userEmail].filter(Boolean);
     try {
       const expressRes = await exportContactSheetToAdobeExpress({
@@ -125,9 +181,9 @@ export async function main(params = {}) {
     } catch (expressErr) {
       const reason =
         expressErr.code === 'TOKEN_EXPIRED'
-          ? 'Your saved token for the target IMS Org has expired — please paste a fresh token in Target IMS Org / Profile.'
+          ? 'Your saved session for the target IMS Org has expired — please sign in again in Target IMS Org.'
           : expressErr.code === 'UserNotEntitled'
-          ? 'The selected IMS Org is not entitled to Adobe Express — select your Express-entitled Target IMS Org token.'
+          ? 'The selected IMS Org is not entitled to Adobe Express — select your Express-entitled Target IMS Org.'
           : expressErr.message || expressErr.code || 'direct cloud creation requires an Express/Firefly token in Target IMS Org';
       return pdfGenerateWorkerMain({
         ...params,

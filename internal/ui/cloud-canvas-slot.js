@@ -1,36 +1,24 @@
 // Internal demo UI slot for Firefly Boards and Adobe Express exports, including
-// cross-IMS-Org target profile auto-detection and token persistence.
-import React, { useEffect, useState } from 'react';
-
-function decodeTokenClaims(rawToken) {
-  try {
-    const clean = String(rawToken || '').trim().replace(/^Bearer\s+/i, '');
-    const parts = clean.split('.');
-    if (parts.length < 2) return {};
-    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    return JSON.parse(atob(b64));
-  } catch {
-    return {};
-  }
-}
+// cross-IMS-Org popup OAuth 2.0 + PKCE login and server-side profile persistence.
+import React, { useEffect, useRef, useState } from 'react';
 
 export function useCloudCanvas({ authCtx, callAction, guestConnection }) {
-  const [, setClusterProfiles] = useState([]);
-  const [savedBoardsProfiles, setSavedBoardsProfiles] = useState(() => {
-    try {
-      const raw = window.localStorage?.getItem('cs_saved_boards_profiles');
-      return raw ? JSON.parse(raw) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [savedBoardsProfiles, setSavedBoardsProfiles] = useState([]);
   const [boardsAccountMode, setBoardsAccountMode] = useState('current');
+  const [oauthConfigured, setOauthConfigured] = useState(false);
+  const [oauthRedirectUri, setOauthRedirectUri] = useState('');
+  const [oauthInFlight, setOauthInFlight] = useState(null); // { state, label } | null
+  const [oauthError, setOauthError] = useState('');
+  const [showManualFallback, setShowManualFallback] = useState(false);
   const [customBoardsToken, setCustomBoardsToken] = useState('');
   const [customBoardsOrgName, setCustomBoardsOrgName] = useState('');
-  const [detectingBoardsOrg, setDetectingBoardsOrg] = useState(false);
+  const [savingManualProfile, setSavingManualProfile] = useState(false);
   const [boardsShareEmail, setBoardsShareEmail] = useState('');
-  const [invalidatedProfileIds, setInvalidatedProfileIds] = useState({});
   const [copiedExpressLink, setCopiedExpressLink] = useState(false);
+
+  const popupRef = useRef(null);
+  const pollTimerRef = useRef(null);
+  const activeStateRef = useRef(null);
 
   function copyTextToClipboard(text) {
     try {
@@ -52,267 +40,253 @@ export function useCloudCanvas({ authCtx, callAction, guestConnection }) {
     }
   }
 
-  function syncFromPrefs(prefsRes, ctx) {
-    if (Array.isArray(prefsRes?.savedBoardsProfiles) && prefsRes.savedBoardsProfiles.length > 0) {
-      setSavedBoardsProfiles(prefsRes.savedBoardsProfiles);
-      try {
-        window.localStorage?.setItem('cs_saved_boards_profiles', JSON.stringify(prefsRes.savedBoardsProfiles));
-      } catch {
-        // ignore
-      }
-      const defId = prefsRes.defaultBoardsProfileId || prefsRes.savedBoardsProfiles[0]?.id;
-      if (defId && prefsRes.savedBoardsProfiles.some((p) => p.id === defId)) {
-        setBoardsAccountMode(`saved:${defId}`);
-      }
-    } else if (savedBoardsProfiles.length > 0) {
-      const defId = prefsRes?.defaultBoardsProfileId || savedBoardsProfiles[0]?.id;
-      if (defId && savedBoardsProfiles.some((p) => p.id === defId)) {
-        setBoardsAccountMode(`saved:${defId}`);
-      }
-      callAction(
-        'prefs',
-        {
-          method: 'PUT',
-          body: {
-            savedBoardsProfiles,
-            defaultBoardsProfileId: defId,
-          },
-        },
-        ctx
-      ).catch(() => {});
+  function stopOAuthPolling() {
+    if (pollTimerRef.current) {
+      clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
     }
+    activeStateRef.current = null;
+    setOauthInFlight(null);
   }
 
   useEffect(() => {
-    if (!authCtx?.accessToken) return;
-    setBoardsShareEmail((prev) => prev || authCtx.email || '');
-    let cancelled = false;
-    (async () => {
-      try {
-        const [orgsRes, clusterRes] = await Promise.all([
-          fetch('https://ims-na1.adobelogin.com/ims/organizations/v6', {
-            headers: { Authorization: `Bearer ${authCtx.accessToken}` },
-          })
-            .then((r) => (r.ok ? r.json() : []))
-            .catch(() => []),
-          fetch('https://ims-na1.adobelogin.com/ims/account_cluster/v2', {
-            headers: { Authorization: `Bearer ${authCtx.accessToken}` },
-          })
-            .then((r) => (r.ok ? r.json() : null))
-            .catch(() => null),
-        ]);
-        if (cancelled) return;
-        const orgNameById = new Map();
-        const orgList = Array.isArray(orgsRes) ? orgsRes : orgsRes?.organizations || [];
-        for (const o of orgList) {
-          const ident = o?.orgRef?.ident ? `${o.orgRef.ident}@${o.orgRef.authSrc || 'AdobeOrg'}` : o?.orgId;
-          if (ident && o?.orgName) orgNameById.set(ident.toLowerCase(), o.orgName);
-        }
-        const accounts = clusterRes?.data || clusterRes?.accounts || [];
-        const mapped = accounts
-          .filter((acc) => acc?.userId && acc.userId !== authCtx.userId)
-          .map((acc) => {
-            const orgId = acc.owningOrgId || '';
-            const orgName =
-              orgNameById.get(orgId.toLowerCase()) ||
-              acc.orgName ||
-              acc.displayName ||
-              orgId ||
-              acc.userId;
-            return {
-              userId: acc.userId,
-              orgId,
-              label: `${orgName}${acc.email ? ` (${acc.email})` : ''}`,
-            };
-          });
-        setClusterProfiles(mapped);
-      } catch {
-        // non-fatal
-      }
-    })();
+    // Clean up any legacy browser-stored cross-org tokens on mount
+    try {
+      window.localStorage?.removeItem('cs_saved_boards_profiles');
+    } catch {
+      // ignore
+    }
     return () => {
-      cancelled = true;
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
     };
-  }, [authCtx]);
+  }, []);
 
   useEffect(() => {
-    if (!Array.isArray(savedBoardsProfiles) || savedBoardsProfiles.length === 0) return;
-    const nextInvalid = {};
-    for (const p of savedBoardsProfiles) {
-      if (p?.tokenExpired) {
-        nextInvalid[p.id] = true;
+    if (!authCtx?.email) return;
+    setBoardsShareEmail((prev) => prev || authCtx.email || '');
+  }, [authCtx?.email]);
+
+  function applyPrefsResponse(prefsRes) {
+    if (!prefsRes || typeof prefsRes !== 'object') return;
+    if (typeof prefsRes.oauthConfigured === 'boolean') {
+      setOauthConfigured(prefsRes.oauthConfigured);
+    }
+    if (prefsRes.oauthRedirectUri) {
+      setOauthRedirectUri(prefsRes.oauthRedirectUri);
+    }
+    if (Array.isArray(prefsRes.savedBoardsProfiles)) {
+      setSavedBoardsProfiles(prefsRes.savedBoardsProfiles);
+      const defId = prefsRes.defaultBoardsProfileId;
+      if (defId === 'current') {
+        setBoardsAccountMode('current');
+      } else if (defId && prefsRes.savedBoardsProfiles.some((p) => p.id === defId)) {
+        setBoardsAccountMode(`saved:${defId}`);
+      } else if (prefsRes.savedBoardsProfiles.length === 0) {
+        setBoardsAccountMode('current');
+      } else {
+        const firstActive = prefsRes.savedBoardsProfiles.find((p) => !p.tokenExpired || p.hasRefreshToken);
+        setBoardsAccountMode(firstActive ? `saved:${firstActive.id}` : 'current');
       }
     }
-    if (Object.keys(nextInvalid).length > 0) {
-      setInvalidatedProfileIds((prev) => ({ ...prev, ...nextInvalid }));
-    }
-  }, [savedBoardsProfiles]);
+  }
 
-  function isTokenExpired(rawToken, profileId = null) {
-    if (profileId && invalidatedProfileIds[profileId]) return true;
-    const found = profileId ? savedBoardsProfiles.find((p) => p.id === profileId) : null;
-    if (found?.tokenExpired) return true;
-    const claims = decodeTokenClaims(rawToken);
-    const created = Number(claims.created_at);
-    const expiresIn = Number(claims.expires_in);
-    if (created > 0 && expiresIn > 0) {
-      return Date.now() > created + expiresIn - 60_000;
-    }
-    if (Number(claims.exp) > 0) {
-      return Date.now() > Number(claims.exp) * 1000 - 60_000;
+  function syncFromPrefs(prefsRes) {
+    applyPrefsResponse(prefsRes);
+  }
+
+  async function finalizeOAuthState(state) {
+    if (!state || activeStateRef.current !== state) return false;
+    try {
+      const res = await callAction('prefs', {
+        method: 'GET',
+        query: { authState: state },
+      });
+      if (res?.status === 'complete') {
+        stopOAuthPolling();
+        setOauthError('');
+        applyPrefsResponse(res);
+        if (res.profile?.id) {
+          setBoardsAccountMode(`saved:${res.profile.id}`);
+        }
+        setShowManualFallback(false);
+        guestConnection?.host?.toast?.display?.({
+          variant: 'positive',
+          message: `Signed in to "${res.profile?.name || 'Target IMS Org'}".`,
+        });
+        return true;
+      }
+      if (res?.status === 'error') {
+        stopOAuthPolling();
+        setOauthError(res.error || 'Cross-org sign-in was cancelled or failed.');
+        return true;
+      }
+    } catch (err) {
+      // Transient poll error — keep polling until timeout or user cancels
     }
     return false;
   }
 
-  async function handleCustomBoardsTokenChange(val) {
-    setCustomBoardsToken(val);
-    const clean = String(val || '').trim().replace(/^Bearer\s+/i, '');
-    if (clean.split('.').length < 2) return;
-
-    const claims = decodeTokenClaims(clean);
-    const fallbackName = claims.org
-      ? `${claims.org.replace('@AdobeOrg', '')}${claims.email ? ` (${claims.email})` : ''}`
-      : claims.email || claims.name || 'Firefly Boards Org';
-    if (!customBoardsOrgName) {
-      setCustomBoardsOrgName(fallbackName);
+  // Listen for postMessage from the OAuth popup callback page
+  useEffect(() => {
+    function onMessage(event) {
+      const data = event?.data;
+      if (!data || data.type !== 'cs-ims-auth-complete') return;
+      if (data.state && data.state === activeStateRef.current) {
+        finalizeOAuthState(data.state);
+      }
     }
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [authCtx]);
 
-    setDetectingBoardsOrg(true);
+  async function handleStartOAuthPopup({ prompt = 'select_account', replaceProfileId = null } = {}) {
+    setOauthError('');
     try {
-      const [orgsRes, profRes] = await Promise.all([
-        fetch('https://ims-na1.adobelogin.com/ims/organizations/v6', {
-          headers: { Authorization: `Bearer ${clean}` },
-        })
-          .then((r) => (r.ok ? r.json() : []))
-          .catch(() => []),
-        fetch('https://ims-na1.adobelogin.com/ims/profile/v1', {
-          headers: { Authorization: `Bearer ${clean}` },
-        })
-          .then((r) => (r.ok ? r.json() : null))
-          .catch(() => null),
-      ]);
-      const orgList = Array.isArray(orgsRes) ? orgsRes : orgsRes?.organizations || [];
-      const targetOrgId = String(claims.org || '').toLowerCase();
-      let resolvedOrgName = '';
-      for (const o of orgList) {
-        const ident = o?.orgRef?.ident ? `${o.orgRef.ident}@${o.orgRef.authSrc || 'AdobeOrg'}` : o?.orgId || '';
-        if (targetOrgId && ident.toLowerCase() === targetOrgId && o?.orgName) {
-          resolvedOrgName = o.orgName;
-          break;
+      const startRes = await callAction('prefs', {
+        method: 'POST',
+        body: {
+          action: 'start_oauth',
+          prompt,
+          replaceProfileId,
+        },
+      });
+      const { state, authorizeUrl } = startRes || {};
+      if (!state || !authorizeUrl) {
+        throw new Error('Could not initialize Adobe IMS sign-in.');
+      }
+
+      const w = 520;
+      const h = 700;
+      const left = Math.max(0, Math.round((window.screen?.width || 1280) / 2 - w / 2));
+      const top = Math.max(0, Math.round((window.screen?.height || 800) / 2 - h / 2));
+      const popup = window.open(
+        authorizeUrl,
+        'adobe_ims_org_login',
+        `width=${w},height=${h},left=${left},top=${top},popup=yes,resizable=yes,scrollbars=yes`
+      );
+      if (!popup) {
+        throw new Error('Popup was blocked by your browser. Please allow popups for this site and try again.');
+      }
+
+      popupRef.current = popup;
+      activeStateRef.current = state;
+      setOauthInFlight({ state, startedAt: Date.now() });
+
+      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+      const startedAt = Date.now();
+      pollTimerRef.current = setInterval(async () => {
+        if (Date.now() - startedAt > 5 * 60 * 1000) {
+          stopOAuthPolling();
+          setOauthError('Sign-in timed out. Click "Sign in to Another Org" to try again.');
+          return;
         }
-      }
-      if (!resolvedOrgName && orgList.length === 1 && orgList[0]?.orgName) {
-        resolvedOrgName = orgList[0].orgName;
-      }
-      const emailStr = profRes?.email || claims.email || '';
-      if (resolvedOrgName) {
-        setCustomBoardsOrgName(`${resolvedOrgName}${emailStr ? ` (${emailStr})` : ''}`);
-      } else if (profRes?.displayName && !claims.org) {
-        setCustomBoardsOrgName(`${profRes.displayName} (Personal)`);
-      }
-    } catch {
-      // keep fallbackName
-    } finally {
-      setDetectingBoardsOrg(false);
+        const done = await finalizeOAuthState(state);
+        if (!done && popupRef.current && popupRef.current.closed) {
+          // Give one final poll in case the popup closed right after the callback saved state
+          const finalCheck = await finalizeOAuthState(state);
+          if (!finalCheck) {
+            stopOAuthPolling();
+          }
+        }
+      }, 1500);
+    } catch (err) {
+      stopOAuthPolling();
+      setOauthError(err.message || 'Could not start cross-org sign-in.');
     }
   }
 
-  async function handleSaveBoardsProfile() {
-    const cleanToken = customBoardsToken.trim().replace(/^Bearer\s+/i, '');
-    if (!cleanToken) return null;
-    const claims = decodeTokenClaims(cleanToken);
-    const existingSaved = boardsAccountMode.startsWith('saved:')
-      ? savedBoardsProfiles.find((p) => p.id === boardsAccountMode.slice('saved:'.length))
-      : null;
-    const name =
-      customBoardsOrgName.trim() ||
-      existingSaved?.name ||
-      (claims.org ? claims.org.replace('@AdobeOrg', '') : '') ||
-      claims.email ||
-      'Firefly Boards Org';
-    const id = existingSaved?.id || `bprof_${(claims.org || name).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32)}`;
-    const entry = {
-      id,
-      name,
-      orgId: claims.org || '',
-      email: claims.email || '',
-      token: cleanToken,
-      tokenExpired: false,
-      updatedAt: new Date().toISOString(),
-    };
-    setInvalidatedProfileIds((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    const nextList = [...savedBoardsProfiles.filter((p) => p.id !== id && p.name !== name), entry];
-    setSavedBoardsProfiles(nextList);
-    setBoardsAccountMode(`saved:${id}`);
-    setCustomBoardsToken('');
-    setCustomBoardsOrgName('');
+  function handleCancelOAuth() {
     try {
-      window.localStorage?.setItem('cs_saved_boards_profiles', JSON.stringify(nextList));
+      if (popupRef.current && !popupRef.current.closed) {
+        popupRef.current.close();
+      }
     } catch {
       // ignore
     }
-    callAction('prefs', {
-      method: 'PUT',
-      body: {
-        savedBoardsProfiles: nextList,
-        defaultBoardsProfileId: id,
-      },
-    }).catch(() => {});
-    guestConnection?.host?.toast?.display?.({
-      variant: 'positive',
-      message: `Saved Firefly Boards org "${name}".`,
-    });
-    return entry;
+    stopOAuthPolling();
+  }
+
+  async function handleSaveManualProfile() {
+    const cleanToken = customBoardsToken.trim().replace(/^Bearer\s+/i, '');
+    if (!cleanToken) return null;
+    setSavingManualProfile(true);
+    setOauthError('');
+    try {
+      const existingId = boardsAccountMode.startsWith('saved:')
+        ? boardsAccountMode.slice('saved:'.length)
+        : null;
+      const res = await callAction('prefs', {
+        method: 'POST',
+        body: {
+          action: 'save_manual_profile',
+          token: cleanToken,
+          name: customBoardsOrgName.trim() || undefined,
+          profileId: existingId || undefined,
+        },
+      });
+      applyPrefsResponse(res);
+      if (res?.profile?.id) {
+        setBoardsAccountMode(`saved:${res.profile.id}`);
+      }
+      setCustomBoardsToken('');
+      setCustomBoardsOrgName('');
+      setShowManualFallback(false);
+      guestConnection?.host?.toast?.display?.({
+        variant: 'positive',
+        message: `Saved Target IMS Org "${res?.profile?.name || 'Target Org'}".`,
+      });
+      return res?.profile || null;
+    } catch (err) {
+      setOauthError(err.message || 'Failed saving target IMS Org token.');
+      return null;
+    } finally {
+      setSavingManualProfile(false);
+    }
   }
 
   async function handleRemoveSavedBoardsProfile(id) {
-    const nextList = savedBoardsProfiles.filter((p) => p.id !== id);
-    setSavedBoardsProfiles(nextList);
-    setBoardsAccountMode(nextList[0] ? `saved:${nextList[0].id}` : 'current');
     try {
-      window.localStorage?.setItem('cs_saved_boards_profiles', JSON.stringify(nextList));
+      const res = await callAction('prefs', {
+        method: 'POST',
+        body: { action: 'remove_profile', profileId: id },
+      });
+      applyPrefsResponse(res);
     } catch {
-      // ignore
+      const nextList = savedBoardsProfiles.filter((p) => p.id !== id);
+      setSavedBoardsProfiles(nextList);
+      setBoardsAccountMode(nextList[0] ? `saved:${nextList[0].id}` : 'current');
     }
-    callAction('prefs', {
-      method: 'PUT',
-      body: {
-        savedBoardsProfiles: nextList,
-        defaultBoardsProfileId: nextList[0]?.id || null,
-      },
-    }).catch(() => {});
   }
 
-  async function resolveBoardsBearerToken() {
+  async function resolveTargetSelection() {
     if (boardsAccountMode.startsWith('saved:')) {
       const id = boardsAccountMode.slice('saved:'.length);
       const saved = savedBoardsProfiles.find((p) => p.id === id);
       if (customBoardsToken.trim()) {
-        const refreshed = await handleSaveBoardsProfile();
-        if (refreshed?.token) return refreshed.token;
+        const refreshed = await handleSaveManualProfile();
+        if (refreshed?.id) return { boardsProfileId: refreshed.id };
       }
-      if (saved?.token) {
-        if (isTokenExpired(saved.token, saved.id)) {
+      if (saved) {
+        if (saved.tokenExpired && !saved.hasRefreshToken) {
           throw new Error(
-            `Your saved token for "${saved.name}" has expired or was logged out — please paste a fresh token from Firefly Boards or Adobe Express in the Target IMS Org section.`
+            `Your session for "${saved.name}" has expired — please click "Sign in" in Target IMS Org to refresh it.`
           );
         }
         callAction('prefs', {
-          method: 'PUT',
-          body: { defaultBoardsProfileId: id },
+          method: 'POST',
+          body: { action: 'set_default_profile', profileId: id },
         }).catch(() => {});
-        return saved.token;
+        return { boardsProfileId: id };
       }
     }
-    if (boardsAccountMode === 'custom' && customBoardsToken.trim()) {
-      const savedEntry = await handleSaveBoardsProfile();
-      return savedEntry?.token || customBoardsToken.trim().replace(/^Bearer\s+/i, '');
+    if (customBoardsToken.trim()) {
+      const savedEntry = await handleSaveManualProfile();
+      if (savedEntry?.id) return { boardsProfileId: savedEntry.id };
     }
-    return null;
+    return { boardsProfileId: null };
   }
 
   return {
@@ -320,12 +294,12 @@ export function useCloudCanvas({ authCtx, callAction, guestConnection }) {
     syncFromPrefs,
     async prepareGeneratePayload(outputFormat = 'pdf') {
       const isCloudCanvas = outputFormat === 'boards' || outputFormat === 'express';
-      const boardsBearerToken = isCloudCanvas ? await resolveBoardsBearerToken() : null;
+      const target = isCloudCanvas ? await resolveTargetSelection() : { boardsProfileId: null };
       return {
         outputFormat,
         extraBody: isCloudCanvas
           ? {
-              boardsBearerToken,
+              boardsProfileId: target.boardsProfileId,
               boardsShareEmail: boardsShareEmail.trim() || null,
             }
           : {},
@@ -380,8 +354,7 @@ export function useCloudCanvas({ authCtx, callAction, guestConnection }) {
       const selectedSaved = boardsAccountMode.startsWith('saved:')
         ? savedBoardsProfiles.find((p) => p.id === boardsAccountMode.slice('saved:'.length))
         : null;
-      const selectedExpired = Boolean(selectedSaved && isTokenExpired(selectedSaved.token, selectedSaved.id));
-      const showTokenEditor = boardsAccountMode === 'custom' || selectedExpired;
+      const selectedExpired = Boolean(selectedSaved && selectedSaved.tokenExpired && !selectedSaved.hasRefreshToken);
 
       return (
         <div className="s2-field" style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--s2-border-subtle)' }}>
@@ -393,37 +366,36 @@ export function useCloudCanvas({ authCtx, callAction, guestConnection }) {
               onChange={(e) => {
                 const nextVal = e.target.value;
                 setBoardsAccountMode(nextVal);
-                if (nextVal.startsWith('saved:')) {
-                  const sel = savedBoardsProfiles.find((p) => p.id === nextVal.slice('saved:'.length));
-                  if (sel && isTokenExpired(sel.token, sel.id)) {
-                    setCustomBoardsOrgName(sel.name);
-                  }
-                }
+                setOauthError('');
+                const nextProfileId = nextVal.startsWith('saved:')
+                  ? nextVal.slice('saved:'.length)
+                  : 'current';
+                callAction('prefs', {
+                  method: 'POST',
+                  body: { action: 'set_default_profile', profileId: nextProfileId },
+                }).catch(() => {});
               }}
             >
               <option value="current">
                 Current AEM Org ({authCtx?.imsOrg?.replace('@AdobeOrg', '') || 'Default'}) + Auto-share link
               </option>
               {savedBoardsProfiles.length > 0 && (
-                <optgroup label="Saved Target Orgs (Firefly Boards & Express)">
-                  {savedBoardsProfiles.map((p) => {
-                    const expired = isTokenExpired(p.token, p.id);
-                    return (
-                      <option key={p.id} value={`saved:${p.id}`}>
-                        ★ {p.name}{expired ? ' (Token expired — refresh below)' : ''}
-                      </option>
-                    );
-                  })}
+                <optgroup label="Connected Target Orgs (Firefly Boards & Express)">
+                  {savedBoardsProfiles.map((p) => (
+                    <option key={p.id} value={`saved:${p.id}`}>
+                      ★ {p.name}
+                      {p.tokenExpired && !p.hasRefreshToken ? ' (Expired — sign in again)' : ''}
+                    </option>
+                  ))}
                 </optgroup>
               )}
-              <option value="custom">+ Add / Save Another IMS Org Token…</option>
             </select>
             {boardsAccountMode.startsWith('saved:') && (
               <button
                 type="button"
                 className="s2-btn s2-btn-sm"
                 style={{ height: 32 }}
-                title="Remove saved org token"
+                title="Remove connected org"
                 onClick={() => handleRemoveSavedBoardsProfile(boardsAccountMode.slice('saved:'.length))}
               >
                 ✕
@@ -431,22 +403,104 @@ export function useCloudCanvas({ authCtx, callAction, guestConnection }) {
             )}
           </div>
 
-          {showTokenEditor && (
-            <div style={{ marginTop: 8, padding: 10, borderRadius: 6, background: 'var(--s2-bg-base)', border: '1px solid var(--s2-border-subtle)' }}>
-              {selectedExpired && (
-                <div className="s2-banner-warn" style={{ marginBottom: 8, padding: '6px 8px', fontSize: 11.5 }}>
-                  Saved token for <strong>{selectedSaved.name}</strong> has expired. Paste a fresh token below to update it.
-                </div>
-              )}
+          {/* Primary Cross-IMS-Org Popup Sign-In Controls */}
+          <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              type="button"
+              className="s2-btn s2-btn-accent s2-btn-sm"
+              style={{ height: 30 }}
+              disabled={Boolean(oauthInFlight) || !oauthConfigured}
+              title={
+                oauthConfigured
+                  ? 'Open a clean Adobe IMS popup window to sign into another IMS Org'
+                  : 'Set CROSS_ORG_IMS_CLIENT_ID in .env to enable popup login'
+              }
+              onClick={() =>
+                handleStartOAuthPopup({
+                  prompt: 'select_account',
+                  replaceProfileId: selectedExpired ? selectedSaved.id : null,
+                })
+              }
+            >
+              {oauthInFlight
+                ? 'Waiting for sign-in…'
+                : selectedExpired
+                ? `Re-sign in to ${selectedSaved.name.split(' (')[0]}…`
+                : '+ Sign in to Another Org…'}
+            </button>
+            {oauthConfigured && !oauthInFlight && (
+              <button
+                type="button"
+                className="s2-btn s2-btn-quiet s2-btn-sm"
+                style={{ height: 30, fontSize: 11.5 }}
+                title="Force fresh Adobe ID email/password sign-in in popup"
+                onClick={() => handleStartOAuthPopup({ prompt: 'login' })}
+              >
+                Switch Account
+              </button>
+            )}
+            {oauthInFlight && (
+              <button
+                type="button"
+                className="s2-btn s2-btn-quiet s2-btn-sm"
+                style={{ height: 30 }}
+                onClick={handleCancelOAuth}
+              >
+                Cancel
+              </button>
+            )}
+          </div>
+
+          {oauthInFlight && (
+            <div style={{ marginTop: 8, padding: '7px 10px', borderRadius: 6, background: 'var(--s2-bg-base)', border: '1px solid var(--s2-border-subtle)', fontSize: 11.5, color: 'var(--s2-text-secondary)' }}>
+              Complete Adobe IMS sign-in in the popup window. This panel updates automatically when done.
+            </div>
+          )}
+
+          {!oauthConfigured && (
+            <div style={{ marginTop: 8, padding: '7px 10px', borderRadius: 6, background: 'var(--s2-bg-base)', border: '1px solid var(--s2-border-subtle)', fontSize: 11, color: 'var(--s2-text-muted)', lineHeight: 1.45 }}>
+              To enable 1-click popup sign-in, set <code>CROSS_ORG_IMS_CLIENT_ID</code> in <code>.env</code> and register
+              {oauthRedirectUri ? (
+                <>
+                  {' '}
+                  <code style={{ wordBreak: 'break-all' }}>{oauthRedirectUri}</code>
+                </>
+              ) : (
+                ' the ims-callback URL'
+              )}{' '}
+              as a Redirect URI in Adobe Developer Console.
+            </div>
+          )}
+
+          {oauthError && (
+            <div className="s2-banner-warn" style={{ marginTop: 8, padding: '6px 8px', fontSize: 11.5 }}>
+              {oauthError}
+            </div>
+          )}
+
+          {/* Collapsed Advanced Manual Token Fallback */}
+          <div style={{ marginTop: 6 }}>
+            <button
+              type="button"
+              className="s2-btn s2-btn-quiet s2-btn-sm"
+              style={{ padding: '2px 4px', height: 'auto', fontSize: 11, color: 'var(--s2-text-muted)' }}
+              onClick={() => setShowManualFallback((v) => !v)}
+            >
+              {showManualFallback ? '▾ Hide manual token paste' : '▸ Advanced: Paste token manually'}
+            </button>
+          </div>
+
+          {showManualFallback && (
+            <div style={{ marginTop: 6, padding: 10, borderRadius: 6, background: 'var(--s2-bg-base)', border: '1px solid var(--s2-border-subtle)' }}>
               <label className="s2-label">
                 1. Paste Bearer Token from Target Firefly Boards or Adobe Express Tab
               </label>
               <input
                 className="s2-input"
                 type="password"
-                placeholder="Paste Bearer token (auto-detects IMS Org name)…"
+                placeholder="Paste Bearer token (stored server-side only)…"
                 value={customBoardsToken}
-                onChange={(e) => handleCustomBoardsTokenChange(e.target.value)}
+                onChange={(e) => setCustomBoardsToken(e.target.value)}
               />
               <div style={{ fontSize: 11, color: 'var(--s2-text-muted)', marginTop: 4 }}>
                 Tip: In your Firefly Boards or Adobe Express tab DevTools console, run{' '}
@@ -456,24 +510,24 @@ export function useCloudCanvas({ authCtx, callAction, guestConnection }) {
               </div>
 
               <label className="s2-label" style={{ marginTop: 8 }}>
-                2. Org / Profile Name {detectingBoardsOrg ? '(Detecting org name…)' : '(Auto-detected or custom)'}
+                2. Org / Profile Name (Optional — auto-detected server-side)
               </label>
               <div style={{ display: 'flex', gap: 6 }}>
                 <input
                   className="s2-input"
                   type="text"
                   placeholder="e.g. Adobe Corp / Creative Studio Org"
-                  value={customBoardsOrgName || (selectedSaved?.name ?? '')}
+                  value={customBoardsOrgName}
                   onChange={(e) => setCustomBoardsOrgName(e.target.value)}
                 />
                 <button
                   type="button"
                   className="s2-btn s2-btn-accent s2-btn-sm"
                   style={{ height: 32 }}
-                  disabled={!customBoardsToken.trim()}
-                  onClick={handleSaveBoardsProfile}
+                  disabled={!customBoardsToken.trim() || savingManualProfile}
+                  onClick={handleSaveManualProfile}
                 >
-                  {selectedExpired ? 'Update Token' : 'Save Org'}
+                  {savingManualProfile ? 'Saving…' : 'Save Org'}
                 </button>
               </div>
             </div>

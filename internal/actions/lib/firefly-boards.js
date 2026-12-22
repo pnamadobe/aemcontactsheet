@@ -364,18 +364,31 @@ export async function exportContactSheetToFireflyBoard({
 
   async function fetchBoundedRawBlob(asset, initialTargetPx = 2048, initialQuality = 'print') {
     if (!aem || !asset) return null;
+    const isPng =
+      String(asset.format || '').toLowerCase().includes('png') || /\.png$/i.test(asset.name || '');
     const attempts =
       initialTargetPx > 1024
-        ? [
-            { targetPx: initialTargetPx, quality: initialQuality },
-            { targetPx: 1024, quality: 'screen' },
-            { targetPx: 600, quality: 'screen' },
-          ]
+        ? isPng
+          ? [
+              // Try high-res PNG first (preserves alpha if it fits <= 600 KB), then fall back to high-res JPEG
+              // so photographic PNGs don't drop down to tiny 319px thumbnails.
+              { targetPx: initialTargetPx, quality: initialQuality, minLongEdge: 640 },
+              { targetPx: initialTargetPx, quality: initialQuality, preferJpeg: true },
+              { targetPx: 1280, quality: 'print', preferJpeg: true },
+              { targetPx: 1024, quality: 'screen', preferJpeg: true },
+              { targetPx: 600, quality: 'screen', preferJpeg: true },
+            ]
+          : [
+              { targetPx: initialTargetPx, quality: initialQuality },
+              { targetPx: 1024, quality: 'screen' },
+              { targetPx: 600, quality: 'screen' },
+            ]
         : [
-            { targetPx: initialTargetPx, quality: initialQuality },
-            { targetPx: 480, quality: 'screen' },
+            { targetPx: initialTargetPx, quality: initialQuality, ...(isPng ? { preferJpeg: true } : {}) },
+            { targetPx: 480, quality: 'screen', ...(isPng ? { preferJpeg: true } : {}) },
           ];
     let smallest = null;
+    let bestSmallUnderCap = null;
     for (const opts of attempts) {
       try {
         const { buffer } = await aem.fetchAssetThumbnailBuffer(asset, opts);
@@ -385,6 +398,14 @@ export async function exportContactSheetToFireflyBoard({
           smallest = { buffer, dims };
         }
         if (buffer.length <= MAX_RAW_BLOB_BYTES) {
+          const longEdge = Math.max(dims.width, dims.height);
+          if (opts.minLongEdge && longEdge < opts.minLongEdge) {
+            // Keep as fallback, but try high-res JPEG next so we don't settle for a 319px thumbnail
+            if (!bestSmallUnderCap || longEdge > Math.max(bestSmallUnderCap.dims.width, bestSmallUnderCap.dims.height)) {
+              bestSmallUnderCap = { buffer, dims };
+            }
+            continue;
+          }
           return {
             type: 'rawBlob',
             bytesBase64: buffer.toString('base64'),
@@ -396,6 +417,15 @@ export async function exportContactSheetToFireflyBoard({
       } catch {
         // try next smaller rendition
       }
+    }
+    if (bestSmallUnderCap) {
+      return {
+        type: 'rawBlob',
+        bytesBase64: bestSmallUnderCap.buffer.toString('base64'),
+        mimeType: bestSmallUnderCap.dims.mimeType,
+        width: bestSmallUnderCap.dims.width,
+        height: bestSmallUnderCap.dims.height,
+      };
     }
     // If all fetched renditions exceeded MAX_RAW_BLOB_BYTES, prefer presigned thumbnailUrl when available
     if (asset.thumbnailUrl?.startsWith('https://')) {
