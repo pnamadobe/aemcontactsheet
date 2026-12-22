@@ -59,3 +59,15 @@ _Compiled Dec 22, 2026._
 ### Finding 5 — `scripts/with-demo-config.js` Post-Deploy Sequence Patch Fragility (Priority 4 — Implemented)
 - **Location:** `scripts/with-demo-config.js`
 - **Implemented Fix:** Replaced the hardcoded action list with `extractSecuredWebActions(demoYaml)` which auto-discovers every `web: 'yes'` + `require-adobe-auth: true` action from `internal/app.config.demo.yaml` (automatically excluding public actions like `ims-callback` and non-web workers) and documented why the sequence patch exists.
+
+---
+
+## 3. Verification Summary (Dec 22, 2026)
+
+- **Unit & Integration Tests (`npm run test:all`):** 23/23 passing (including Cross–IMS Org OAuth 2.0 + PKCE, ownership enforcement, server-side token sanitization, and silent `refresh_token` renewal).
+- **Adobe Exchange Readiness (`npm run build:exchange`):** Passed (`scripts/check-exchange.js` scanned 77 files; zero internal files in `npm pack` / `dist/app.zip`).
+- **Live Browser E2E Verification (`547DimSquid` Production in AEM Assets View):**
+  - Verified refactored `ContactSheetDialog` (`contactSheetStyles.js`, `usePreviewThumbnails.js`, `usePdfDownload.js`, `DialogStateViews.js`, `WatermarkSection.js`) with zero JS runtime errors on both 49-asset and 7-asset selections.
+  - Verified `WatermarkSection` live preview rendering (`CONFIDENTIAL` 45° overlay) and Target IMS Org dropdown persistence (`Current AEM Org + Auto-share link`).
+  - Verified **Send to Firefly Boards** uniform high-resolution PNG fallback across all 7 `in-your-jeans-var-01..07.png` assets.
+  - Verified **Save PDF to AEM** (`1 page · 7 assets · 960 KB`) and instant `blob:` **Download PDF** resolution via `usePdfDownload`.
