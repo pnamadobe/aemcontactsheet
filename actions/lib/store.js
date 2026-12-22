@@ -13,8 +13,8 @@ function isOpenWhiskRuntime() {
 async function getStateClient() {
   if (isOpenWhiskRuntime()) {
     try {
-      const sdk = await import('@adobe/aio-sdk');
-      const State = sdk.State || sdk.default?.State;
+      const mod = await import('@adobe/aio-lib-state');
+      const State = mod.default || mod;
       return await State.init();
     } catch (err) {
       console.error('State.init failed, falling back to Files:', err.message);
@@ -26,8 +26,8 @@ async function getStateClient() {
 async function getFilesClient() {
   if (isOpenWhiskRuntime()) {
     try {
-      const sdk = await import('@adobe/aio-sdk');
-      const Files = sdk.Files || sdk.default?.Files;
+      const mod = await import('@adobe/aio-lib-files');
+      const Files = mod.default || mod;
       return await Files.init();
     } catch (err) {
       console.error('Files.init failed:', err.message);

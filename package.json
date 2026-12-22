@@ -36,13 +36,13 @@
     "demo": "node scripts/build-demo.js"
   },
   "dependencies": {
-    "@adobe/aio-sdk": "^6",
+    "@adobe/aio-lib-files": "^4.1.4",
+    "@adobe/aio-lib-state": "^5.4.0",
     "@adobe/uix-guest": "^0.10.5",
     "@pdf-lib/fontkit": "^1.1.1",
     "openwhisk": "^3.21.8",
     "pdf-lib": "^1.17.1",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "react-router-dom": "^6.28.0"
+    "react-dom": "^18.3.1"
   }
 }
